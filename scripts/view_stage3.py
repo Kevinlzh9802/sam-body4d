@@ -28,6 +28,8 @@ Usage:
   uv run --no-sync python scripts/view_stage3.py experiments/stage3_local/cam06_batch01/cam06_seg010/stage3
   uv run --no-sync python scripts/view_stage3.py <cam06 out> <cam08 out> --frames 5400 6000 --stride 2
   uv run --no-sync python scripts/view_stage3.py <mvfit dir> --frames 6000 6300
+For comparisons, the Playback panel has a show/hide checkbox for each input folder.
+Enable "Show IDs" to display each person's ID and, when comparing, its folder.
 Open http://localhost:8080. On a cluster node, forward the port first:
   ssh -L 8080:localhost:8080 <login node>   (then run there, or hop on to the node)
 """
@@ -209,7 +211,7 @@ class Person:
     verts: np.ndarray    # (len(frames), V, 3) float32, in the rig / world frame (m)
     faces: np.ndarray
     cam: Optional[Camera]
-    source: str = ""     # e.g. "cam06" or "mvfit" (a show/hide toggle per source)
+    source: str = ""     # input folder name (a show/hide toggle per source)
 
 
 def expand_mvfit_root(path: str) -> List[str]:
@@ -238,6 +240,22 @@ def recording_of(out_dir: str, opts: Dict[str, str]) -> Tuple[Optional[int], Opt
         if summary.get("session") is not None and summary.get("batch") is not None:
             return int(summary["session"]), int(summary["batch"])
     return session_of(camera_number(out_dir, opts)), batch_number(out_dir, opts)
+
+
+def source_names(out_dirs: List[str]) -> Dict[str, str]:
+    """Map each output to its input folder name, disambiguating duplicate basenames."""
+    roots = {}
+    for out_dir in out_dirs:
+        opts = read_run_options(out_dir)
+        root = mvfit_root_of(out_dir) if opts.get("mode") == "mvfit" else None
+        roots[out_dir] = os.path.realpath(root or out_dir)
+    paths = set(roots.values())
+    counts = {}
+    for path in paths:
+        name = os.path.basename(path)
+        counts[name] = counts.get(name, 0) + 1
+    return {out_dir: os.path.basename(path) if counts[os.path.basename(path)] == 1 else path
+            for out_dir, path in roots.items()}
 
 
 def floor_camera(mvfit_root: str, cam_name: str) -> Tuple[Optional[Camera], Optional[str]]:
@@ -450,6 +468,7 @@ def main() -> None:
     if len(recordings) > 1:
         raise SystemExit(f"[ERROR] The outputs are from different recordings (session, batch): {sorted(recordings, key=str)}; "
                          "frame numbers only match within one session (cam06-10 / cam01-05) and batch.")
+    sources_by_dir = source_names(out_dirs)
     for out_dir in out_dirs:
         opts = read_run_options(out_dir)
         cam_num = camera_number(out_dir, opts)
@@ -495,7 +514,7 @@ def main() -> None:
         if os.path.realpath(mesh_dir) in loaded_mesh_dirs:
             continue
         loaded_mesh_dirs.add(os.path.realpath(mesh_dir))
-        label = "mvfit" if opts.get("mode") == "mvfit" else cam_name
+        label = sources_by_dir[out_dir]
         loaded = load_people(mesh_dir, args.frames, args.stride, set(args.ids or []), to_rig, scale, label,
                              args.vertices_dir, None if args.full_res else args.verts)
         n_frames = sum(len(p.frames) for p in loaded)
