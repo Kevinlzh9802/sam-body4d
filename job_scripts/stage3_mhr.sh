@@ -1,7 +1,7 @@
 #!/bin/bash
 # Stage 3, height option: raw MHR params -> smoothed, mask-aligned, grounded
 # meshes (stage3_mhr.py) -> $SMOOTH_DIR/<seq>/stage3_height/meshes_4d_individual/,
-# plus reproj_overlay.mp4 there (the meshes on every Stage 1 frame)
+# plus reproj_overlay_cam_NN.mp4 there (the meshes on every Stage 1 frame)
 #
 # Steps (stage3_mhr.py, one person at a time): temporal smoothing -> MHR forward ->
 # mask reprojection -> ground (each person scaled about the camera centre +
@@ -32,7 +32,7 @@
 #   -cam <num> -b <spec> | -all <prefix> | <seq> ...   (see lib/common.sh)
 #   -sigma <frames>              smoothing width (default: stage3_mhr.py's)
 #   -no-smooth | -no-mask | -no-ground   leave a step out (to compare)
-#   -no-video                    no reproj_overlay.mp4
+#   -no-video                    no reproj_overlay_cam_NN.mp4
 #   -camera-space                export in camera space even with extrinsics
 #   -camera                      = -no-ground -camera-space -no-video, into
 #                                stage3_camera: the per-camera input of the multi-view

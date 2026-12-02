@@ -1,7 +1,7 @@
 #!/bin/bash
 # Stage 3, multi-view (cosilab, DAIC): one world-frame body per person fitted to all cameras of a session and batch
 # (stage3_mvfit.py) -> $MVFIT_DIR/session<S>_batch<BB>[_f<a>-<b>]/ under the multi-view root (lib/dataset.sh
-# MV_ROOT): world/<pid>.npz, cameras/<seq>/ (run options, extrinsics, reproj_overlay.mp4), summary.json.
+# MV_ROOT): world/<pid>.npz, cameras/<seq>/ (run options, extrinsics, reproj_overlay_cam_NN.mp4), summary.json.
 #
 # Needs Stage 2 -fisheye output ($FISHEYE_RAW_DIR/<seq>/raw_mhr.pt; job_scripts/stage2_sam3body.sh -fisheye) of every
 # camera taking part. Cameras: session 1 = cam06-10, session 2 = cam01-04 + side cams 12-15 (cam05 has no
@@ -31,7 +31,7 @@
 #   -merge                 the merge step of -parts (no fitting)
 #   -video                 also render the overlay videos in the fit job (default: no; slow, more than an hour per
 #                          camera for 600 frames on 8 CPUs)
-#   -render                CPU job: only the overlay videos of an existing fit (cameras/<seq>/reproj_overlay.mp4)
+#   -render                CPU job: only the overlay videos of an existing fit (cameras/<seq>/reproj_overlay_cam_NN.mp4)
 #   -sbatch "<flags>"      extra sbatch flags
 #   -- <args>              passed on to stage3_mvfit.py
 set -euo pipefail

@@ -4,7 +4,8 @@ Reprojection overlay video of a Stage 3 output: every Stage 1 frame with each
 person's final mesh projected onto it (filled silhouette + outline), the body
 skeleton (primary joints only) and the person's IDs, and the Stage 1 mask
 outlines in the same colour (grey: a mask without a mesh)
--> <stage3_dir>/reproj_overlay.mp4 (H.264, 60 fps by default).
+-> <stage3_dir>/reproj_overlay_cam_NN.mp4 with NN the camera number (reproj_overlay.mp4 when the camera is not
+known, e.g. conflab), H.264, 60 fps by default.
 
 Works on any Stage 3 output folder (stage3_camera, stage3_noground, conflab's
 world exports, stage3_mvfit.py's cameras/<seq>/ with the shared world bodies of
@@ -27,6 +28,7 @@ import argparse
 import io
 import json
 import os
+import re
 import sys
 import time
 import zipfile
@@ -51,6 +53,14 @@ from utils.camera_utils import adjust_K, read_camera_intrinsics_new
 from utils.id_mapping import find_segment_for_frame, load_segment_id_mappings
 
 VIDEO_NAME = "reproj_overlay.mp4"
+
+
+def video_name(stage3_dir: str, opts: Dict[str, str]) -> str:
+    """reproj_overlay_cam_NN.mp4 for camera NN: stage3_mvfit.py's 'camera' option, else a camNN_batchBB folder in the
+    output path (cosilab). Otherwise reproj_overlay.mp4 (e.g. conflab, whose sequences share one intrinsics file)."""
+    m = (re.fullmatch(r"cam(\d+)", opts.get("camera", ""))
+         or re.search(r"(?:^|/)cam(\d{2})_batch\d+(?:/|$)", os.path.abspath(stage3_dir)))
+    return f"reproj_overlay_cam_{int(m.group(1)):02d}.mp4" if m else VIDEO_NAME
 KP_ROW = {k: i for i, k in enumerate(PRIMARY_KPS)}
 # Per person and frame: silhouette contours (int16 pixels) and the primary joints'
 # pixels (NaN behind the camera)
@@ -267,7 +277,7 @@ def render_overlay_video(stage3_dir: str, stage1_dir: Optional[str] = None, out_
     t0 = time.time()
     opts = read_run_options(stage3_dir)
     stage1_dir = stage1_dir or stage1_dir_of(stage3_dir, opts)
-    out_path = out_path or os.path.join(stage3_dir, VIDEO_NAME)
+    out_path = out_path or os.path.join(stage3_dir, video_name(stage3_dir, opts))
     images = Stage1Frames(stage1_dir, "images", (".jpg", ".jpeg", ".png", ".bmp"))
     masks = Stage1Frames(stage1_dir, "masks", (".png", ".bmp"))
     # stage3_mvfit.py: one world body per person, shared by every camera (mesh_dir in the run options)

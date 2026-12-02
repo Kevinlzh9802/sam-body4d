@@ -22,7 +22,7 @@ whole frames x people grid):
 Steps 1, 3 and 4 can be switched off (--no-smooth, --no-mask-reproj, --no-ground)
 to compare. Plots: diagnostics/ (raw pred_cam_t), reproj_overlay/ (final meshes
 and body skeletons on the Stage 1 frames, every --overlay-interval frames, 100 by
-default), reproj_overlay.mp4 (the same on every frame,
+default), reproj_overlay_cam_NN.mp4 (the same on every frame,
 scripts/render_overlay_video.py; --no-video to skip), and with extrinsics the
 world-space height / feet / ground plots.
 """
@@ -134,7 +134,7 @@ def main() -> None:
     ap.add_argument("--mhr-batch-size", type=int, default=256)
     ap.add_argument("--overlay-interval", type=int, default=OVERLAY_INTERVAL,
                     help="Frames between reprojection overlays (reproj_overlay/); 0 = none")
-    ap.add_argument("--no-video", action="store_true", help="No reprojection overlay video (reproj_overlay.mp4)")
+    ap.add_argument("--no-video", action="store_true", help="No reprojection overlay video (reproj_overlay_cam_NN.mp4)")
     # 1. smoothing
     ap.add_argument("--no-smooth", action="store_true")
     ap.add_argument("--smooth-sigma-pose", type=float, default=SmoothConfig.sigma_pose,

@@ -24,7 +24,7 @@ Output (--out-dir, default <SB4D_OUTPUT_ROOT>/mvfit/session<S>_batch<BB>[_f<star
                              (T, 3, 3) in the floor frame, trans_cm, body_pose, hand, face, shape, scale), cameras
   cameras/<camXX_batchBB>/   per camera: stage3_run_options.txt (fisheye camera, Stage 1 folder, mesh_dir = world/),
                              extrinsics/extrinsic_cam_<MM>.json (floor frame, cm, with K and D) for every camera,
-                             reproj_overlay.mp4 (scripts/render_overlay_video.py; --no-video to skip)
+                             reproj_overlay_cam_NN.mp4 (scripts/render_overlay_video.py; --no-video to skip)
   summary.json               sync, floor, per person: start/final metrics per camera, loss history, timing
 To view in 3D without torch: bash scripts/local_sif.sh python scripts/export_mvfit_vertices.py <out dir> (re-poses the
 bodies), then uv run --no-sync python scripts/view_stage3.py <out dir>.
