@@ -169,6 +169,23 @@ Existing files will be detected and skipped automatically.
 
 We provide multiple ways to run inference:
 
+### Comparing MVFit outputs
+
+Export the world-body vertices first with `scripts/export_mvfit_vertices.py` if
+the fits do not contain vertices. Then render two MVFit output directories:
+
+```bash
+uv sync --only-group viz
+uv run --no-sync python scripts/render_mvfit_comparison.py <mvfit1> <mvfit2> \
+  --frames 6000 6600 --stride 2 --output comparison.mp4
+```
+
+The renderer needs `ffmpeg` with `libx264`. It reads only mesh data, uses the
+saved viewer camera for the orbit's starting direction, and renders at
+2560x1440 by default. See `--help` for resolution and mesh-quality options.
+The grid and each run's calibrated cameras are shown where visible; framing
+prioritizes the people. Input runs should use aligned world coordinates.
+
 ### 1. Interactive Gradio App (`app.py`)
 **Best for**: Manual annotation and exploration
 ```bash

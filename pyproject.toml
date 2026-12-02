@@ -30,6 +30,7 @@ dependencies = [
     "transformers~=4.57.3",
     "accelerate~=1.12.0",
     "imageio[ffmpeg]",
+    "pillow>=10.1",
     "viser~=1.1.1",  # scripts/view_stage3.py
 
     # MoGe
@@ -41,6 +42,7 @@ dependencies = [
 # then uv run --no-sync python scripts/view_stage3.py ...
 viz = [
     "numpy",
+    "pillow>=10.1",
     "viser~=1.1.1",
 ]
 

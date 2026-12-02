@@ -2929,6 +2929,7 @@ dependencies = [
     { name = "moge" },
     { name = "omegaconf" },
     { name = "opencv-python" },
+    { name = "pillow" },
     { name = "psutil" },
     { name = "pycocotools" },
     { name = "pyrender" },
@@ -2943,6 +2944,7 @@ dependencies = [
 [package.dev-dependencies]
 viz = [
     { name = "numpy" },
+    { name = "pillow" },
     { name = "viser" },
 ]
 
@@ -2961,6 +2963,7 @@ requires-dist = [
     { name = "moge", git = "https://github.com/microsoft/MoGe.git" },
     { name = "omegaconf", specifier = "~=2.3.0" },
     { name = "opencv-python", specifier = "~=4.12.0.88" },
+    { name = "pillow", specifier = ">=10.1" },
     { name = "psutil", specifier = "~=7.1.3" },
     { name = "pycocotools", specifier = "~=2.0.10" },
     { name = "pyrender", specifier = "~=0.1.45" },
@@ -2975,6 +2978,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 viz = [
     { name = "numpy" },
+    { name = "pillow", specifier = ">=10.1" },
     { name = "viser", specifier = "~=1.1.1" },
 ]
 
