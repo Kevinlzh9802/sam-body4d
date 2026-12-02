@@ -229,6 +229,17 @@ def mvfit_root_of(path: str) -> Optional[str]:
     return None
 
 
+def recording_of(out_dir: str, opts: Dict[str, str]) -> Tuple[Optional[int], Optional[int]]:
+    root = mvfit_root_of(out_dir)
+    summary_path = os.path.join(root, "summary.json") if root else None
+    if summary_path and os.path.isfile(summary_path):
+        with open(summary_path, "r", encoding="utf-8") as fh:
+            summary = json.load(fh)
+        if summary.get("session") is not None and summary.get("batch") is not None:
+            return int(summary["session"]), int(summary["batch"])
+    return session_of(camera_number(out_dir, opts)), batch_number(out_dir, opts)
+
+
 def floor_camera(mvfit_root: str, cam_name: str) -> Tuple[Optional[Camera], Optional[str]]:
     """The camera *cam_name* posed in an mvfit run's floor frame (metres), and that run's extrinsics dir."""
     paths = sorted(glob.glob(os.path.join(mvfit_root, "cameras", "*", "extrinsics",
@@ -435,8 +446,7 @@ def main() -> None:
     shown_cams = set()
     spaces = set()
     # Only cameras of one session and batch show the same moments
-    recordings = {(session_of(camera_number(d, o)), batch_number(d, o))
-                  for d, o in ((d, read_run_options(d)) for d in out_dirs)}
+    recordings = {recording_of(d, read_run_options(d)) for d in out_dirs}
     if len(recordings) > 1:
         raise SystemExit(f"[ERROR] The outputs are from different recordings (session, batch): {sorted(recordings, key=str)}; "
                          "frame numbers only match within one session (cam06-10 / cam01-05) and batch.")
