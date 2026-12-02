@@ -18,7 +18,7 @@
 # where the Stage 1 folder is only read.
 #
 # Run with bash on a login node (DelftBlue or DAIC, auto-detected); the script
-# submits itself to SLURM, one CPU job (4 h) per sequence (-all cam06 -> 7 jobs),
+# submits itself to SLURM, one CPU job (8 h) per sequence (-all cam06 -> 7 jobs),
 # running the code checkout at CODE_HOST (lib/cluster.sh).
 #
 # Usage:
