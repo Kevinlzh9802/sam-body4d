@@ -17,6 +17,31 @@ import torch.nn.functional as F
 from PIL import Image
 
 
+def _describe_projection(verts: torch.Tensor, t: torch.Tensor, K: torch.Tensor, mask_scale: float) -> str:
+    """One line on where (F, P, 3) local vertices + (F, 3) translations project:
+    non-finite counts, z range and pixel range, to see why none are in the image."""
+    with torch.no_grad():
+        v_cam = verts + t.unsqueeze(1)
+        bad_v = int((~torch.isfinite(verts).all(-1).all(-1)).sum())
+        bad_t = int((~torch.isfinite(t).all(-1)).sum())
+        z = v_cam[..., 2]
+        fin = torch.isfinite(v_cam).all(-1)
+        front = fin & (z > 0.1)
+        s = (f"frames with non-finite vertices {bad_v}/{t.shape[0]}, non-finite t {bad_t}; "
+             f"t range x [{t[:, 0].min():.2f}, {t[:, 0].max():.2f}] y [{t[:, 1].min():.2f}, {t[:, 1].max():.2f}] "
+             f"z [{t[:, 2].min():.2f}, {t[:, 2].max():.2f}] m; ")
+        if not front.any():
+            zf = z[fin]
+            return s + (f"no finite vertex with z > 0.1 (finite z range [{zf.min():.2f}, {zf.max():.2f}])"
+                        if zf.numel() else "no finite vertex at all")
+        p = v_cam[front] @ K.T
+        uv = p[:, :2] / p[:, 2:3] * mask_scale
+        return s + (f"in front {int(front.sum())}/{front.numel()} vertices, z [{z[front].min():.2f}, "
+                    f"{z[front].max():.2f}], u [{uv[:, 0].min():.0f}, {uv[:, 0].max():.0f}], "
+                    f"v [{uv[:, 1].min():.0f}, {uv[:, 1].max():.0f}] px; K f={float(K[0, 0]):.0f} "
+                    f"cx={float(K[0, 2]):.0f} cy={float(K[1, 2]):.0f}")
+
+
 @dataclass
 class MaskReprojOptConfig:
     iters: int = 200
@@ -298,6 +323,10 @@ def optimize_mask_reprojection(
 
     best_loss = float("inf")
     best_dt = dt.detach().clone()
+    # Set before the loop: an iteration with no projected vertex skips the rest
+    n_frames = n_coverage = 0
+    zero = torch.tensor(0.0, device=device)
+    loss_vertex_in_mask = loss_coverage = loss_prior = loss_vel = loss_accel = zero
 
     for it in range(int(cfg.iters)):
         opt.zero_grad(set_to_none=True)
@@ -375,6 +404,15 @@ def optimize_mask_reprojection(
         if loss.item() < best_loss:
             best_loss = loss.item()
             best_dt = dt.detach().clone()
+
+    if best_loss == float("inf"):
+        # No iteration had a vertex in front of the camera and inside the mask
+        # image (dt never moves then, so every iteration saw t0 as it is)
+        print(f"[WARN] obj_id={obj_id}: no projected vertex in the {W}x{H} mask in any of "
+              f"{len(valid_frames)} frames, mask reprojection skipped. "
+              + _describe_projection(verts_v, t0[fidx], K, cfg.mask_scale))
+        return t0, {"skipped": True, "reason": "no projected vertex in the mask image",
+                    "valid_frames": len(valid_frames)}
 
     # Compute final hard metrics for logging
     with torch.no_grad():

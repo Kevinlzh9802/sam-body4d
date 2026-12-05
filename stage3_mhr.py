@@ -105,6 +105,25 @@ def mhr_forward(head_pose, params: Dict[str, torch.Tensor], device: torch.device
     return verts, j3d
 
 
+def report_nonfinite(mhr: Dict[str, torch.Tensor], slots: List[List[int]], obj_ids: List[int],
+                     frame_names: List[str], label: str) -> None:
+    """Warn about NaN/inf MHR params per person. One NaN frame matters: the
+    per-person median of shape/scale (smoothing) then makes every frame NaN."""
+    T, N = len(frame_names), len(obj_ids)
+    found = False
+    for k, v in mhr.items():
+        a = v.reshape(T, N, -1)
+        for si, oid in enumerate(obj_ids):
+            idx = [t for t in range(T) if slots[t][si] == oid]
+            bad = [frame_names[t] for t in idx if not torch.isfinite(a[t, si]).all()]
+            if bad:
+                found = True
+                print(f"[WARN] {label}: {k} non-finite for person {oid} in {len(bad)}/{len(idx)} frames, "
+                      f"e.g. {bad[:5]}")
+    if not found:
+        print(f"[INFO] {label}: all MHR params finite")
+
+
 class FrameSubset:
     """verts[bi] for the (frame, person) slots kept for the overlay plots."""
 
@@ -187,6 +206,7 @@ def main() -> None:
     T, N = len(frame_names), len(obj_ids)
     frame_numbers = np.array([int(n) for n in frame_names])
     print(f"[INFO] T={T}, N={N}, device={device}")
+    report_nonfinite(mhr, slots, obj_ids, frame_names, "raw")
 
     run_pred_cam_t_diagnostics(
         mhr=mhr, frame_obj_ids_slots=slots, frame_names=frame_names, obj_ids_all=obj_ids,
@@ -199,6 +219,7 @@ def main() -> None:
     if not args.no_smooth:
         mhr = smooth_mhr_params(mhr, frame_names, slots, obj_ids, SmoothConfig(
             sigma_pose=args.smooth_sigma_pose, sigma_rot=args.smooth_sigma_rot, sigma_cam=args.smooth_sigma_cam))
+        report_nonfinite(mhr, slots, obj_ids, frame_names, "smoothed")
 
     K_np, _dist = read_camera_intrinsics_new(args.camera_intrinsics_json)
     K_np = adjust_K(K_np, scale=float(args.camera_scale))
@@ -225,6 +246,11 @@ def main() -> None:
             raise FileNotFoundError(f"Mask directory not found: {mask_dir} (use --no-mask-reproj to skip)")
         masks = load_masks_for_sequence(mask_dir, frame_names, device=device)
         print(f"[INFO] Loaded {len(masks)} mask frames")
+        if masks:
+            mh, mw = next(iter(masks.values())).shape
+            print(f"[INFO] Mask size {mw}x{mh}; K (camera scale {args.camera_scale}): f={K_np[0, 0]:.0f}, "
+                  f"cx={K_np[0, 2]:.0f}, cy={K_np[1, 2]:.0f} (centre of a {2 * K_np[0, 2]:.0f}x"
+                  f"{2 * K_np[1, 2]:.0f} image)")
         if segment_id_mappings:
             a2c_per_frame = [{a: c for c, a in m.items()}
                              for m in consecutive_to_actual_per_frame(frame_names, segment_id_mappings)]
@@ -284,6 +310,9 @@ def main() -> None:
                     obj_id=oid, mask_ids=mask_ids, cfg=mask_cfg,
                 )
                 t_p[run] = t_run
+                if m.get("skipped"):
+                    print(f"[WARN]   person {oid}: mask step skipped for frames "
+                          f"{frame_names[int(fr[0])]}-{frame_names[int(fr[-1])]} ({len(fr)} frames)")
                 runs_metrics.append({"frames": [frame_names[int(fr[0])], frame_names[int(fr[-1])]], **m})
             summary["mask_reproj"][str(oid)] = runs_metrics
 
