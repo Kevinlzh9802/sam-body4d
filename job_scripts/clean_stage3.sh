@@ -1,8 +1,8 @@
 #!/bin/bash
-# Deletes Stage 3 output folders made with the old extrinsics (before the
-# idiap_params recalibration, commit 1e7c98d): <dir>/<seq>/stage3_height* and
-# <dir>/<seq>/stage3_multiview* (any -sigma / -label suffix). stage3_camera
-# folders do not use extrinsics and are left alone.
+# Deletes the multi-view option's Stage 3 folders: <dir>/<seq>/stage3_camera*
+# (step 1, GBs per person with vertices) and <dir>/<seq>/stage3_multiview* (any
+# -sigma / -label suffix). The height option's stage3_height folders are kept
+# unless named in -labels.
 #
 # Lists the folders and their sizes unless -delete is given. Runs directly on a
 # login node (no SLURM).
@@ -10,17 +10,17 @@
 # Usage:
 #   bash job_scripts/clean_stage3.sh                    # list only
 #   bash job_scripts/clean_stage3.sh -delete            # delete them
-#   bash job_scripts/clean_stage3.sh -labels "stage3_height stage3_multiview stage3_noground"
+#   bash job_scripts/clean_stage3.sh -labels stage3_multiview   # keep stage3_camera
 #
 # Options:
 #   -dir <path>          Stage 3 output dir (default: /tudelft.net/staff-umbrella/DEEF/COSILab/keypoints)
-#   -labels "<a> <b>"    folder name prefixes (default: "stage3_height stage3_multiview")
+#   -labels "<a> <b>"    folder name prefixes (default: "stage3_camera stage3_multiview")
 #   -no-size             skip du (faster on large trees)
 #   -delete              actually delete
 set -euo pipefail
 
 DIR=/tudelft.net/staff-umbrella/DEEF/COSILab/keypoints
-LABELS="stage3_height stage3_multiview"
+LABELS="stage3_camera stage3_multiview"
 DELETE=0
 SIZE=1
 while [[ $# -gt 0 ]]; do
@@ -38,7 +38,6 @@ done
 targets=()
 shopt -s nullglob
 for label in $LABELS; do
-  [[ "$label" == stage3_camera* ]] && { echo "[ERROR] stage3_camera does not depend on extrinsics; not deleting it" >&2; exit 2; }
   for d in "$DIR"/*/"$label"*/; do
     targets+=("${d%/}")
   done
