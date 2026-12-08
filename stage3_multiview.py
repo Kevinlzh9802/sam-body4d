@@ -7,9 +7,11 @@ Input: Stage 3 outputs of several cameras of one recording session and batch,
 exported in camera space without the ground step (stage3_mhr.py
 --export-camera-space --no-ground; job_scripts/stage3_multiview.sh makes them
 as <seq>/stage3_camera). cosilab has two sessions, separate recordings:
-session 1 = cam06-10 (rig calibration parameters-camera-06-to-10.json),
-session 2 = cam01-05 (parameters-camera-01-to-04.json; cam05 is not in it, so
-it cannot take part). Within a session and batch the same frame number is the
+session 1 = cam06-10, session 2 = cam01-05. --calib is the session's rig
+calibration: camera_calibration/idiap_params/mingling_<session>_top (one
+camera-<MM>/extrinsic.json per camera, poses in the origin camera's frame;
+recalibrated 2026-11, cam05 added 2026-12), or an old libCalib
+parameters-camera-AA-to-BB.json. Within a session and batch the same frame number is the
 same moment in every camera, and real person IDs are the same across cameras.
 Inputs from different sessions or batches are refused. Negative IDs (people
 outside the study) are ignored.
@@ -56,7 +58,7 @@ flat for a few frames around it (cam06/cam08, batch01 seg010: ~3.0 cm within
 
 Usage:
   python stage3_multiview.py <cam06>/stage3_camera <cam08>/stage3_camera ... \\
-      --calib extrinsics/parameters-camera-06-to-10.json
+      --calib <camera_calibration>/idiap_params/mingling_1_top
 """
 
 from __future__ import annotations
@@ -383,7 +385,8 @@ def export_camera(c: CamInput, extr_path: str, args, ground_cfg: Optional[Ground
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("inputs", nargs="+", help="camera-space, no-ground Stage 3 outputs of one rig and batch")
-    ap.add_argument("--calib", required=True, help="rig calibration (parameters-camera-AA-to-BB.json)")
+    ap.add_argument("--calib", required=True,
+                    help="rig calibration: idiap_params/mingling_<session>_top (or parameters-camera-AA-to-BB.json)")
     ap.add_argument("--label", default="stage3_multiview", help="output folder name, next to each input")
     ap.add_argument("--world-scale", type=float, default=100.0, help="world units per metre (100 = cm)")
     ap.add_argument("--max-ray-gap", type=float, default=0.3, help="m; samples whose rays miss more are left out")

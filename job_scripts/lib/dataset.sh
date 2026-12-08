@@ -12,7 +12,7 @@
 #   annotations   video_frame_annotations/<seq>* (first)    video_frame_annotations (flat)
 #   intrinsics    intrinsics/parameters-camera-{MM}.json    intrinsics/parameters-camera-04.json
 #   extrinsics    extrinsics/extrinsic_cam_{MM}.json        extrinsics/extrinsic_zh_<first digit>.json
-#                 (optional)                                (required by Stage 3)
+#                 (optional; DAIC: RIG_CALIB_DIR below)     (required by Stage 3)
 #
 # Per-sequence stage folders (<dir>/<seq>/) default to bbox_kp/ for all stages,
 # and intrinsics/, extrinsics/ to the dataset root (CAMERA_DIR).
@@ -24,7 +24,15 @@
 #   SMOOTH_DIR  /tudelft.net/staff-umbrella/DEEF/COSILab/keypoints (for now;
 #               was $COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_smoothed;
 #               SB4D_STAGE3_OUT overrides it)
-#   CAMERA_DIR  $COSILAB_PROJECT_HOST/data_temp/keypoints
+#   CAMERA_DIR  $COSILAB_PROJECT_HOST/data_temp/keypoints (intrinsics/)
+#   RIG_CALIB_DIR  $COSILAB_4TU_HOST/processed/videos/camera_calibration/idiap_params
+#               (extrinsics, recalibrated 2026-11 + cam05, see its ../README.md):
+#               mingling_<session>_top/camera[-_]<MM>/extrinsic.json, the camera's
+#               pose in the session's origin camera frame (06 / 01). Stage 3 height
+#               takes the camera's file (stage3_mhr.py turns it into floor
+#               extrinsics with the origin camera 3.5 m up), multi-view the
+#               session folder. Elsewhere RIG_CALIB_DIR is empty: CAMERA_DIR/extrinsics/
+#               (extrinsic_cam_<MM>.json, libCalib parameters-camera-AA-to-BB.json).
 
 load_dataset() {
   DATASET="$1"
@@ -54,6 +62,7 @@ load_dataset() {
   RAW_DIR=$BBOX_DIR
   SMOOTH_DIR=$BBOX_DIR
   CAMERA_DIR=$DATA_ROOT
+  RIG_CALIB_DIR=""
   # Extra host:container[:ro] mounts for run_in_container; DATA_ROOT_BIND=0 leaves
   # out the $DATA_ROOT mount
   EXTRA_BINDS=()
@@ -63,6 +72,7 @@ load_dataset() {
     RAW_DIR=$COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_raw
     SMOOTH_DIR="${SB4D_STAGE3_OUT:-/tudelft.net/staff-umbrella/DEEF/COSILab/keypoints}"
     CAMERA_DIR=$COSILAB_PROJECT_HOST/data_temp/keypoints
+    RIG_CALIB_DIR=$COSILAB_4TU_HOST/processed/videos/camera_calibration/idiap_params
     # Every folder Stage 2/3 use is mounted below; $DATA_ROOT
     # (neon/zonghuan/data/cosilab: videos, annotations for Stage 1, not run on DAIC) is gone
     DATA_ROOT_BIND=0
@@ -82,10 +92,39 @@ load_dataset() {
 # batch, the same frame number is the same moment in every camera.
 COSILAB_SESSIONS=([1]="06 07 08 09 10" [2]="01 02 03 04 05")
 
-# The rig calibration (parameters-camera-AA-to-BB.json in <dir>) that has camera
-# <MM>; prints nothing if none has it (cam05 for now).
+# Session (1 or 2) of a two-digit cosilab camera; nothing if none.
+cam_session() {
+  local s
+  for s in "${!COSILAB_SESSIONS[@]}"; do
+    [[ " ${COSILAB_SESSIONS[$s]} " == *" $1 "* ]] && { echo "$s"; return 0; }
+  done
+  return 0
+}
+
+# idiap_params extrinsic.json of two-digit camera <MM> (camera-MM in session 1,
+# camera_MM in session 2); nothing if there is none.
+idiap_extrinsic() {
+  local session f
+  session="$(cam_session "$1")"
+  [ -n "$session" ] || return 0
+  for f in "$RIG_CALIB_DIR/mingling_${session}_top/camera-$1/extrinsic.json" \
+           "$RIG_CALIB_DIR/mingling_${session}_top/camera_$1/extrinsic.json"; do
+    [ -f "$f" ] && { echo "$f"; return 0; }
+  done
+  return 0
+}
+
+# The rig calibration that has camera <MM>; nothing if none has it. With
+# RIG_CALIB_DIR: its session folder idiap_params/mingling_<session>_top, else the
+# libCalib parameters-camera-AA-to-BB.json in <dir> (cam05 is in none of those).
 rig_calibration_for_cam() {
-  local dir="$1" cam=$((10#$2)) f
+  local dir="$1" mm cam=$((10#$2)) f
+  mm="$(printf %02d "$cam")"
+  if [ -n "$RIG_CALIB_DIR" ]; then
+    f="$(idiap_extrinsic "$mm")"
+    [ -z "$f" ] || dirname "$(dirname "$f")"
+    return 0
+  fi
   for f in "$dir"/parameters-camera-*-to-*.json; do
     [[ "$(basename "$f")" =~ camera-([0-9]{2})-to-([0-9]{2}) ]] || continue
     if (( cam >= 10#${BASH_REMATCH[1]} && cam <= 10#${BASH_REMATCH[2]} )); then
@@ -93,6 +132,7 @@ rig_calibration_for_cam() {
       return 0
     fi
   done
+  return 0
 }
 
 # Two-digit camera number of a cosilab sequence (cam06_batch01 -> 06).
@@ -131,9 +171,16 @@ seq_intrinsics() {
   fi
 }
 
+# The extrinsics file Stage 3 height gets (printed even if it does not exist, for
+# the launcher's message).
 seq_extrinsics() {
+  local mm f
   if [ "$DATASET" = conflab ]; then
     echo "$CAMERA_DIR/extrinsics/extrinsic_zh_${1:0:1}.json"
+  elif [ -n "$RIG_CALIB_DIR" ]; then
+    mm="$(seq_cam "$1")"
+    f="$(idiap_extrinsic "$mm")"
+    echo "${f:-$RIG_CALIB_DIR/mingling_$(cam_session "$mm")_top/camera-$mm/extrinsic.json}"
   else
     echo "$CAMERA_DIR/extrinsics/extrinsic_cam_$(seq_cam "$1").json"
   fi

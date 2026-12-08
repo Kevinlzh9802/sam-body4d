@@ -4,8 +4,9 @@ Browser viewer (viser) for Stage 3 meshes: plays back every person of one or
 more stage3_mhr.py / stage3_multiview.py outputs (meshes_4d_individual/<id>.npz).
 
 Camera-space outputs (--export-camera-space) of several cameras of one rig are
-placed with the rig's multi-camera calibration (libCalib JSON
-parameters-camera-AA-to-BB.json, poses relative to camera AA), which is also
+placed with the rig's multi-camera calibration (--calib: a cosilab
+idiap_params/mingling_<session>_top folder, or a libCalib JSON
+parameters-camera-AA-to-BB.json; poses relative to camera AA), which is also
 used to draw the camera frustums. Without a floor calibration the scene is
 levelled from the people themselves: "up" is the mean body axis, and the floor
 is at the median foot height. World-space outputs (Stage 3 with
@@ -55,7 +56,11 @@ class Camera:
 
 
 def load_rig_calibration(path: str) -> List[Camera]:
-    """Cameras of a libCalib multi-camera JSON; names from AA-to-BB in the file name."""
+    """Cameras of a rig, the reference camera first: a cosilab idiap_params session
+    folder (load_idiap_rig), or a libCalib multi-camera JSON (names from AA-to-BB
+    in the file name)."""
+    if os.path.isdir(path):
+        return load_idiap_rig(path)
     with open(path, "r", encoding="utf-8") as fh:
         cams = json.load(fh)["Calibration"]["cameras"]
     m = re.search(r"camera-(\d+)-to-(\d+)", os.path.basename(path))
@@ -73,6 +78,60 @@ def load_rig_calibration(path: str) -> List[Camera]:
             size=(int(size["width"]), int(size["height"])),
         ))
     return out
+
+
+# cosilab calibration (camera_calibration/idiap_params/, see its README.md):
+#   mingling_<session>_top/camera[-_]<MM>/extrinsic.json  "rvec", "tvec" (m): x_cam = R(rvec) x_world + tvec,
+#                                                         world = the session's origin camera (06 / 01)
+#   intrinsics/camera_<MM>/intrinsic.json                 "intrinsic": K
+IDIAP_CAM_DIR = re.compile(r"camera[-_](\d+)$")
+
+
+def is_idiap_extrinsic(path: str) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return isinstance(d, dict) and "rvec" in d and "tvec" in d
+
+
+def load_idiap_extrinsic(path: str) -> Tuple[str, np.ndarray, np.ndarray]:
+    """(cam<MM>, R, t in m) of an idiap_params camera[-_]<MM>/extrinsic.json."""
+    m = IDIAP_CAM_DIR.search(os.path.basename(os.path.dirname(os.path.abspath(path))))
+    if not m:
+        raise ValueError(f"{path}: expected .../camera-<MM>/extrinsic.json or .../camera_<MM>/extrinsic.json")
+    with open(path, "r", encoding="utf-8") as fh:
+        d = json.load(fh)
+    R = _rodrigues(np.asarray(d["rvec"], dtype=np.float64).reshape(3))
+    return f"cam{int(m.group(1)):02d}", R, np.asarray(d["tvec"], dtype=np.float64).reshape(3)
+
+
+def load_idiap_rig(session_dir: str) -> List[Camera]:
+    """Every camera[-_]<MM>/extrinsic.json of an idiap_params session folder, the
+    origin camera (identity pose) first. f and size (frustum drawing only) from
+    ../intrinsics/camera[-_]<MM>/intrinsic.json (image size taken as 2 x the
+    principal point)."""
+    intr_root = os.path.join(os.path.dirname(os.path.abspath(session_dir)), "intrinsics")
+    cams = []
+    for d in sorted(os.listdir(session_dir)):
+        path = os.path.join(session_dir, d, "extrinsic.json")
+        if not IDIAP_CAM_DIR.search(d) or not os.path.isfile(path):
+            continue
+        name, R, t = load_idiap_extrinsic(path)
+        f, size = 960.0, (1920, 1080)
+        for intr in glob.glob(os.path.join(intr_root, f"camera[-_]{name[3:]}", "intrinsic.json")):
+            with open(intr, "r", encoding="utf-8") as fh:
+                K = np.asarray(json.load(fh)["intrinsic"], dtype=np.float64).reshape(3, 3)
+            f, size = float(K[0, 0]), (int(round(2 * K[0, 2])), int(round(2 * K[1, 2])))
+        cams.append(Camera(name, R, t, f, size))
+    if not cams:
+        raise ValueError(f"{session_dir}: no camera-<MM>/extrinsic.json")
+    origin = [c for c in cams if np.abs(c.R - np.eye(3)).max() < 1e-6 and np.abs(c.t).max() < 1e-6]
+    if len(origin) != 1:
+        raise ValueError(f"{session_dir}: expected exactly one origin camera (rvec = tvec = 0), "
+                         f"found {[c.name for c in origin]}")
+    return origin + [c for c in cams if c is not origin[0]]
 
 
 def _rodrigues(rvec: np.ndarray) -> np.ndarray:
@@ -128,8 +187,8 @@ def camera_number(out_dir: str, opts: Dict[str, str]) -> Optional[int]:
 
 # cosilab recording sessions. Within a session (and batch), the same frame
 # number is the same moment in every camera; the two sessions are separate
-# recordings. cam05 has no rig calibration yet (parameters-camera-01-to-04.json),
-# so the multi-view step cannot use it.
+# recordings. cam05 is in the idiap_params calibration (mingling_2_top, since
+# 2026-12) but not in the libCalib parameters-camera-01-to-04.json.
 COSILAB_SESSIONS = {1: (6, 7, 8, 9, 10), 2: (1, 2, 3, 4, 5)}
 
 

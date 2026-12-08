@@ -7,8 +7,11 @@
 # mask reprojection -> ground (each person scaled about the camera centre +
 # shifted along the viewing ray so the feet are on the floor of the extrinsics,
 # the image stays put) -> export in world coordinates.
-# The floor comes from the camera's extrinsics JSON: for cosilab an assumed
-# height of cam01/cam06 (scripts/make_ground_extrinsics.py --height 3.5). The
+# The floor comes from the camera's extrinsics JSON with an assumed height of
+# cam01/cam06 (3.5 m). cosilab on DAIC: the camera's idiap_params
+# mingling_<session>_top/camera-<MM>/extrinsic.json (lib/dataset.sh), turned into
+# <out>/extrinsics/extrinsic_cam_<MM>.json by stage3_mhr.py; elsewhere a ready
+# extrinsic_cam_<MM>.json (scripts/make_ground_extrinsics.py --height 3.5). The
 # multi-view option estimates the floor instead: job_scripts/stage3_multiview.sh.
 #
 # Needs $RAW_DIR/<seq>/raw_mhr.pt (Stage 2), $STAGE1_DIR/<seq>/masks.zip and

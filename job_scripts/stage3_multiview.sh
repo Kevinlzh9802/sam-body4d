@@ -9,9 +9,11 @@
 # cam06-10, session 2 = cam01-05. Within a session and batch the same frame
 # number is the same moment in every camera, so cameras are only combined with
 # the other cameras of their session and batch. A camera takes part if it has
-# Stage 2 output and is in the session's rig calibration
-# (parameters-camera-AA-to-BB.json in the extrinsics folder; cam05 is not in
-# parameters-camera-01-to-04.json, so it is left out with a warning).
+# Stage 2 output and is in the session's rig calibration. cosilab on DAIC:
+# idiap_params/mingling_<session>_top (a camera-<MM>/extrinsic.json per camera,
+# cam01-10 incl. cam05; lib/dataset.sh RIG_CALIB_DIR). Elsewhere the libCalib
+# parameters-camera-AA-to-BB.json in $CAMERA_DIR/extrinsics (cam05 is in none,
+# so it is left out with a warning).
 #
 # Per batch and session:
 #   1. every camera taking part: stage3_mhr.py in camera space without the
@@ -87,7 +89,7 @@ if [ -n "$SESSION" ]; then
   SESSIONS=("$SESSION")
 fi
 expand_batch_spec "$BATCH_SPEC"
-EXTR_DIR="$CAMERA_DIR/extrinsics"
+EXTR_DIR="${RIG_CALIB_DIR:-$CAMERA_DIR/extrinsics}"
 
 SEQS=()
 for bn in "${BATCH_NUMS[@]}"; do SEQS+=("$(printf 'batch%02d' "$bn")"); done

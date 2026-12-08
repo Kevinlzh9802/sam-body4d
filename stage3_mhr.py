@@ -9,7 +9,8 @@ whole frames x people grid):
   2. MHR forward on the person's frames
   3. mask       optimize pred_cam_t so the mesh projects onto the person's Stage 1
                 mask, per run of consecutive frames (smoothing/mask_reproj_opt.py)
-  4. ground     with --extrinsics-json: one scale per person about the camera
+  4. ground     with --extrinsics-json (floor extrinsics, or a cosilab idiap_params
+                camera-<MM>/extrinsic.json + --camera-height): one scale per person about the camera
                 centre + a small per-frame shift along the viewing ray, so the
                 lowest foot is on the floor z=0 while the projection stays put
                 (smoothing/ground_plane_opt.py)
@@ -63,7 +64,9 @@ from utils.plot_ground_info import run_plot_ground_info
 from utils.plot_mesh_heights import plot_mesh_heights
 from utils.zip_utils import cleanup_extracted_dir, make_extract_root, resolve_archive_dir
 from scripts.diagnose_pred_cam_t import run_diagnostics as run_pred_cam_t_diagnostics
+from scripts.make_ground_extrinsics import floor_extrinsic_file
 from scripts.render_overlay_video import render_overlay_video
+from scripts.view_stage3 import is_idiap_extrinsic
 
 MHR_KEYS = ("global_rot", "body_pose", "hand", "scale", "shape", "face")
 OVERLAY_INTERVAL = 100
@@ -150,7 +153,12 @@ def main() -> None:
     ap.add_argument("--camera-intrinsics-json", required=True)
     ap.add_argument("--camera-scale", type=float, default=0.5, help="Stage 1 image size / calibration size")
     ap.add_argument("--extrinsics-json", default=None,
-                    help="world_to_camera extrinsics, floor z=0: enables the ground step and world export")
+                    help="world_to_camera extrinsics, floor z=0: enables the ground step and world export. "
+                         "A cosilab idiap_params camera-<MM>/extrinsic.json (rig pose) is turned into one first "
+                         "(<out>/extrinsics/extrinsic_cam_<MM>.json, see --camera-height)")
+    ap.add_argument("--camera-height", type=float, default=3.5,
+                    help="m; with an idiap_params extrinsic.json: the session's origin camera (06 / 01) is "
+                         "assumed this high above the floor, looking straight down")
     ap.add_argument("--export-camera-space", action="store_true", help="Export camera space even with extrinsics")
     ap.add_argument("--world-scale", type=float, default=100.0, help="World units per metre (100 = cm)")
     ap.add_argument("--mhr-batch-size", type=int, default=256)
@@ -190,6 +198,15 @@ def main() -> None:
     os.makedirs(out_dir, exist_ok=True)
     stage1_dir = args.input_dir or os.path.dirname(args.raw)
     extract_root = make_extract_root("stage3_") if args.input_dir else None
+    # A rig pose (idiap_params) -> floor extrinsics in the output; the run options
+    # (read by render_overlay_video) then name the floor file
+    args.rig_extrinsics_json = None
+    if args.extrinsics_json and is_idiap_extrinsic(args.extrinsics_json):
+        args.rig_extrinsics_json = args.extrinsics_json
+        args.extrinsics_json = floor_extrinsic_file(args.rig_extrinsics_json, float(args.camera_height),
+                                                    float(args.world_scale), os.path.join(out_dir, "extrinsics"))
+        print(f"[INFO] Floor extrinsics {args.extrinsics_json} from {args.rig_extrinsics_json} "
+              f"(origin camera {args.camera_height} m above the floor)")
     with open(os.path.join(out_dir, "stage3_run_options.txt"), "w", encoding="utf-8") as f:
         for k, v in vars(args).items():
             f.write(f"{k}: {v}\n")
