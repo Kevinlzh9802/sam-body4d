@@ -32,7 +32,8 @@
 #   -part <p1|p2|p3|merge>       split run; needs exactly one sequence
 #   -batch_size <n>              frames per inference call (default 16, peaks at ~56 GB
 #                                GPU memory; use 8 on a 48 GB A40/L40)
-#   -frames <first>-<last>       only these batch frames (e.g. 6000-6599, one 10 s segment; development clips)
+#   -frames <first>-<last>[,...] only these batch frames (e.g. 6000-6599, one 10 s segment; development clips;
+#                                several ranges, e.g. 16 frames at every segment start)
 #   -fisheye                     cosilab multi-view pipeline: per-person virtual pinhole crops of the
 #                                fisheye calibration (stage2_sam3body.py --fisheye) -> $FISHEYE_RAW_DIR/<seq>/
 #                                under the multi-view root (lib/dataset.sh MV_ROOT); Stage 1 from the
@@ -104,9 +105,12 @@ esac
 BATCH_ARGS=()
 [ -z "$BATCH_SIZE" ] || BATCH_ARGS=(--batch-size "$BATCH_SIZE")
 if [ -n "$FRAMES" ]; then
-  [[ "$FRAMES" =~ ^([0-9]+)-([0-9]+)$ ]] || die "-frames must be <first>-<last>, got: $FRAMES"
+  [[ "$FRAMES" =~ ^[0-9]+-[0-9]+(,[0-9]+-[0-9]+)*$ ]] || die "-frames must be <first>-<last>[,<first>-<last>...], got: $FRAMES"
   [ -z "$PART" ] || die "-frames and -part don't go together"
-  BATCH_ARGS+=(--frame-numbers "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+  FRAME_NUMS=()
+  IFS=, read -r -a _ranges <<< "$FRAMES"
+  for _r in "${_ranges[@]}"; do FRAME_NUMS+=("${_r%-*}" "${_r#*-}"); done
+  BATCH_ARGS+=(--frame-numbers "${FRAME_NUMS[@]}")
 fi
 
 # Blackwell GPUs need torch built for CUDA >= 12.8
@@ -122,7 +126,11 @@ if [ "$FISHEYE" = 1 ] && [ "$STAGE" = stage2 ]; then
   # Tight request (lib/slurm.sh): 0.60 s per person crop on an A40, ~18 people per frame, +2 min per sequence
   STAGE=stage2_fisheye
   n_frames=$((10#${BATCH_FRAMES:-18000}))
-  [[ "$FRAMES" =~ ^([0-9]+)-([0-9]+)$ ]] && n_frames=$((BASH_REMATCH[2] - BASH_REMATCH[1] + 1))
+  if [ -n "$FRAMES" ]; then
+    n_frames=0
+    IFS=, read -r -a _ranges <<< "$FRAMES"
+    for _r in "${_ranges[@]}"; do n_frames=$((n_frames + ${_r#*-} - ${_r%-*} + 1)); done
+  fi
   export MV_TIME_S=$(( ${#SEQS[@]} * (n_frames * 18 * 6 / 10 + 120) ))
 fi
 if [ -n "$PART" ] && [ ${#SEQS[@]} -ne 1 ]; then

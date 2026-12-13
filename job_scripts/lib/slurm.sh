@@ -56,6 +56,11 @@ sbatch_flags() {
     # prompts / ID check: MHR posing of a few frames runs fine on the CPU, and CPU jobs start much sooner
     mv_prompts)   time=""; partition=""; cpus=""; mem_per_cpu="";               daic_time=0:15:00;    daic_cpus=2;  daic_mem=4G;   daic_gpu="" ;;
     mv_stage1)    time=""; partition=""; cpus=""; mem_per_cpu="";               daic_time=0:50:00;    daic_cpus=4;  daic_mem=35G;  daic_gpu=nvidia_rtx_pro_6000 ;;
+    # Mask backfill (job_scripts/backfill.sh), not measured yet: SAM-3 on 601-frame clips with a few people (backfill)
+    # or ~20 people (cam05 Stage 1, like mv_stage1); the CPU steps decode cam05.mp4 (126k frames, 1080p) once.
+    bf_backfill)  time=""; partition=""; cpus=""; mem_per_cpu="";               daic_time=8:00:00;    daic_cpus=4;  daic_mem=40G;  daic_gpu=nvidia_rtx_pro_6000 ;;
+    bf_stage1)    time=""; partition=""; cpus=""; mem_per_cpu="";               daic_time=24:00:00;   daic_cpus=4;  daic_mem=48G;  daic_gpu=nvidia_rtx_pro_6000 ;;
+    bf_cpu)       time=""; partition=""; cpus=""; mem_per_cpu="";               daic_time=4:00:00;    daic_cpus=4;  daic_mem=8G;   daic_gpu="" ;;
     *) echo "[ERROR] Unknown stage: $stage" >&2; exit 2 ;;
   esac
 

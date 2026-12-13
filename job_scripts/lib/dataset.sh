@@ -54,7 +54,7 @@ load_dataset() {
   # Extra host:container[:ro] mounts for run_in_container
   EXTRA_BINDS=()
   if [ "$CLUSTER" = daic ] && [ "$DATASET" = cosilab ]; then
-    STAGE1_DIR=$COSILAB_4TU_HOST/processed/keypoints/sam3_output
+    STAGE1_DIR=${SB4D_STAGE1_DIR:-$COSILAB_4TU_HOST/processed/keypoints/sam3_output}
     RAW_DIR=$COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_raw
     SMOOTH_DIR=$COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_smoothed
     CAMERA_DIR=$COSILAB_PROJECT_HOST/data_temp/keypoints
@@ -144,17 +144,25 @@ load_mv_dirs() {
   [ "$CLUSTER" = daic ] || die "The multi-view pipeline runs on DAIC (it reads the cosilab project and $MV_ROOT)"
   # Its jobs are billed to daic-eemcs-insy-reit (user, 2026-11-25: fair-share on -prb ran low); SB4D_ACCOUNT overrides
   export SB4D_ACCOUNT="${SB4D_ACCOUNT:-daic-eemcs-insy-reit}"
-  FISHEYE_RAW_DIR=$MV_ROOT/mhr_raw_fisheye
+  FISHEYE_RAW_DIR=$MV_ROOT/${SB4D_FISHEYE_RAW_NAME:-mhr_raw_fisheye}
   MVFIT_DIR=$MV_ROOT/mvfit
   MV_VIDEO_DIR=$MV_ROOT/video_segs_10s
-  MV_ANNOT_DIR=$MV_ROOT/video_frame_annotations
-  MV_STAGE1_DIR=$MV_ROOT/sam3_output
+  # SB4D_MV_ANNOT_NAME / SB4D_MV_STAGE1_NAME: other folders under MV_ROOT (e.g. a variant of the prompts)
+  MV_ANNOT_DIR=$MV_ROOT/${SB4D_MV_ANNOT_NAME:-video_frame_annotations}
+  MV_STAGE1_DIR=$MV_ROOT/${SB4D_MV_STAGE1_NAME:-sam3_output}
   EXTRA_BINDS+=(
     "$COSILAB_PROJECT_HOST:$COSILAB_PROJECT_HOST:ro"
     "$COSILAB_4TU_HOST:$COSILAB_4TU_HOST:ro"
     "$VOH_SIDE_TIMESTAMPS:$VOH_SIDE_TIMESTAMPS:ro"
     "$MV_ROOT:$MV_ROOT"
   )
+  # The extrinsics (utils/cosilab_camera.py EXTRINSICS_ROOT) stay in the default multi-view root's calibration/ when
+  # SB4D_MV_ROOT points elsewhere (e.g. the mask backfill's own multi-view root): mount them read only.
+  local calib="${SB4D_CALIB_ROOT:-/tudelft.net/staff-umbrella/CaptureLab/neon/sam-body4d/calibration}"
+  case "$calib" in
+    "$MV_ROOT"/*) ;;
+    *) EXTRA_BINDS+=("$calib:$calib:ro") ;;
+  esac
 }
 
 # Refuses an output path on /tudelft.net outside MV_ROOT.

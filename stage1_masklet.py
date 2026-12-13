@@ -34,7 +34,7 @@ import json
 import os
 import re
 import time
-from typing import Dict, List, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any
 
 import cv2
 import numpy as np
@@ -110,7 +110,13 @@ def load_annotation_json(
             continue
         actual_pid = int(label) if not isinstance(label, int) else label
         x, y, w, h = _points_to_bbox_xywh(item.get("points", []))
-        bbox_entries.append({"real_id": actual_pid, "x": x, "y": y, "w": w, "h": h})
+        entry = {"real_id": actual_pid, "x": x, "y": y, "w": w, "h": h}
+        if item.get("mask_png"):
+            # mask prompt (scripts/match_prompts.py --mask-prompts): pixels == mask_value of a label PNG next to the
+            # JSON; used instead of the box
+            entry["mask_png"] = os.path.join(os.path.dirname(path), item["mask_png"])
+            entry["mask_value"] = int(item["mask_value"])
+        bbox_entries.append(entry)
     return bbox_entries
 
 
@@ -135,6 +141,7 @@ def save_masklets(
     out_obj_ids: List[int],
     max_frame_num_to_track: int,
     frame_number_offset: int = 0,
+    first_frame: Optional[Dict[int, int]] = None,
 ):
     """Run SAM-3 propagation and save masks/images with global frame numbering."""
     print("[INFO] Running SAM-3 propagation and saving masks...")
@@ -177,6 +184,8 @@ def save_masklets(
         msk = np.zeros_like(img[:, :, 0], dtype=np.uint16)
         img_vis = img.copy()
         for out_obj_id, out_mask in video_segments[local_idx].items():
+            if first_frame and local_idx < first_frame.get(int(out_obj_id), 0):
+                continue   # prompted later in the clip: nothing before its prompt (the gap-fill tracks it backward)
             mask = (out_mask[0] > 0).astype(np.uint8) * 255
             img_vis = mask_painter(img_vis, mask, mask_color=4 + int(out_obj_id))
             msk[mask == 255] = int(out_obj_id)
@@ -242,6 +251,8 @@ def process_single_segment(
 
     seg_c2a: Dict[int, int] = {}
     out_obj_ids: List[int] = []
+    mask_ids: List[int] = []
+    first_frame: Dict[int, int] = {}
     for i, bbox_entry in enumerate(seg_bbox_entries):
         actual_pid = int(bbox_entry.get("real_id", 0))
         consecutive_id = i + 1
@@ -257,16 +268,28 @@ def process_single_segment(
             w *= cam_res_scale
             h *= cam_res_scale
         rel_box = bbox_xywh_to_rel([x, y, w, h], seg_w, seg_h)
+        pf = int(bbox_entry.get("frame", 0))
+        first_frame[int(consecutive_id)] = pf
         print(
             f"  Consecutive ID {consecutive_id} (actual PID {actual_pid}) "
-            f"at local frame 0 (global {frame_offset})"
+            f"at local frame {pf} (global {frame_offset + pf})"
+            + (" (mask prompt)" if bbox_entry.get("mask_png") else "")
         )
-        _, out_obj_ids, _, _ = predictor.add_new_points_or_box(
-            inference_state=inference_state,
-            frame_idx=0, obj_id=int(consecutive_id), box=rel_box,
-        )
+        if bbox_entry.get("mask_png"):
+            lab = np.array(Image.open(bbox_entry["mask_png"]))
+            pm = lab == int(bbox_entry["mask_value"])
+            if pm.shape != (seg_h, seg_w):
+                pm = cv2.resize(pm.astype(np.uint8), (seg_w, seg_h), interpolation=cv2.INTER_NEAREST) > 0
+            predictor.add_new_mask(inference_state=inference_state, frame_idx=pf, obj_id=int(consecutive_id),
+                                   mask=torch.from_numpy(pm.astype(np.float32)))
+            mask_ids.append(int(consecutive_id))
+        else:
+            _, out_obj_ids, _, _ = predictor.add_new_points_or_box(
+                inference_state=inference_state,
+                frame_idx=pf, obj_id=int(consecutive_id), box=rel_box,
+            )
 
-    out_obj_ids = sorted(set(int(x) for x in out_obj_ids))
+    out_obj_ids = sorted(set(int(x) for x in out_obj_ids) | set(mask_ids))
     print(f"[INFO]   Tracking {len(out_obj_ids)} object(s): {out_obj_ids}")
     print(f"[INFO]   Segment mapping: {seg_c2a}")
 
@@ -278,6 +301,7 @@ def process_single_segment(
         out_obj_ids=out_obj_ids,
         max_frame_num_to_track=max_frames,
         frame_number_offset=frame_offset,
+        first_frame=first_frame,
     )
 
     del inference_state
@@ -285,7 +309,8 @@ def process_single_segment(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    return vis_frames, num_saved, seg_c2a
+    late = {c: f for c, f in first_frame.items() if f > 0}
+    return vis_frames, num_saved, seg_c2a, late
 
 
 # ---------------------------------------------------------------------------
@@ -406,6 +431,14 @@ def main():
         default=0.5,
         help="Scale factor applied to annotation [x,y,w,h] before converting to relative coordinates",
     )
+    parser.add_argument("--backfill", action="store_true",
+                        help="afterwards, track people prompted at segment k+1 but not at k backward through k "
+                             "(utils/backfill.py); the forward-only results are kept as *_forward.*")
+    parser.add_argument("--consistency", action="store_true",
+                        help="with --backfill: identity consistency repair before the gap-fill (utils/consistency.py: "
+                             "wrong prompts -> -2, takeovers re-tracked, cut tracks filled, swollen masks passable)")
+    parser.add_argument("--backfill-agree", type=int, default=0,
+                        help="segments with the backfill agreement check (people in both k and k+1)")
     args = parser.parse_args()
 
     # Resolve config
@@ -497,7 +530,7 @@ def main():
             cumulative_frame_offset += seg_total_frames
             continue
 
-        vis_frames, num_saved, seg_c2a = process_single_segment(
+        vis_frames, num_saved, seg_c2a, late = process_single_segment(
             predictor=predictor,
             seg_path=seg_path,
             seg_bbox_entries=seg_bbox_entries,
@@ -518,6 +551,10 @@ def main():
             "frame_start": cumulative_frame_offset,
             "frame_end": cumulative_frame_offset + num_saved - 1,
             "consecutive_to_actual": {str(k): v for k, v in seg_c2a.items()},
+            # people prompted after frame 0: the gap-fill tracks them backward from their prompt
+            **({"consistency_fill": [{"id": seg_c2a[c], "cid": c, "prompt_frame": f, "stop_frame": -1,
+                                      "override": [], "why": "mid_clip_prompt"} for c, f in sorted(late.items())]}
+               if late else {}),
         })
         cumulative_frame_offset += seg_total_frames
 
@@ -537,6 +574,42 @@ def main():
         width=width,
         height=height,
     )
+
+    if args.backfill:
+        run_backfill(predictor, output_dir, segment_paths, width, height, args.offload_to_cpu, args.backfill_agree,
+                     args.consistency)
+
+
+def run_backfill(predictor, output_dir: str, segment_paths: List[str], width: int, height: int,
+                 offload_to_cpu: bool, agree: int, consistency: bool = False) -> None:
+    """Backward gap-fill of this run's masks (utils/backfill.py), in place; forward-only files kept as *_forward.*."""
+    import shutil
+    from utils.backfill import BackfillConfig, SegmentSource, backfill_sequence
+
+    by_key = {_segment_key_from_path(p): p for p in segment_paths}
+    tmp_out = os.path.join(output_dir, "_backfill_tmp")
+    seq_in = output_dir
+    if consistency:
+        from utils.backfill import MaskArchive
+        from utils.consistency import ConsistencyConfig, apply_repairs, find_repairs
+        seq_in = os.path.join(output_dir, "_consistency_tmp")
+        arc = MaskArchive(output_dir)
+        apply_repairs(arc, find_repairs(arc, ConsistencyConfig()), seq_in)
+    rep = backfill_sequence(
+        predictor, seq_in, tmp_out, lambda key: SegmentSource(by_key[key]),
+        cfg=BackfillConfig(offload_to_cpu=offload_to_cpu), size=(width, height), agree_sample=agree)
+    for name in ("masks.zip", "id_mapping.json", "mask_bbox.json", "masklets_meta.json"):
+        src = os.path.join(output_dir, name)
+        if os.path.exists(src):
+            stem, ext = os.path.splitext(name)
+            os.replace(src, os.path.join(output_dir, f"{stem}_forward{ext}"))
+    for name in os.listdir(tmp_out):
+        os.replace(os.path.join(tmp_out, name), os.path.join(output_dir, name))
+    shutil.rmtree(tmp_out, ignore_errors=True)
+    if consistency:
+        os.replace(os.path.join(seq_in, "consistency_report.json"), os.path.join(output_dir, "consistency_report.json"))
+        shutil.rmtree(seq_in, ignore_errors=True)
+    print(f"[INFO] Backfill: {rep['people_filled']} people filled, {rep['frames_changed']} frames changed")
 
 
 if __name__ == "__main__":

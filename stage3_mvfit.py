@@ -104,11 +104,13 @@ def load_camera_run(path: str, args, frame_range) -> Dict[str, object]:
     weights = {int(k.replace('cam', '')): float(v) for k, v in (w.split('=') for w in args.view_weight)}
     excluded = {(int(c.split('_')[0].replace('cam', '')), int(p)) for c, p in (e.split(':') for e in args.exclude)}
     holdout = cam.name in args.holdout
+    offsets = {int(k.replace('cam', '')): int(v) for k, v in (w.split('=') for w in args.frame_offset)}
+    off = offsets.get(cam_no, 0)
 
     per: Dict[int, Dict[str, list]] = {}
     lo, hi = frame_range
     for fr in payload['frames']:
-        f = int(fr['frame'])
+        f = int(fr['frame']) - off
         if not lo <= f < hi:
             continue
         seen = set()
@@ -137,6 +139,7 @@ def load_camera_run(path: str, args, frame_range) -> Dict[str, object]:
             cam_t=np.stack(d['cam_t'])[order], kp2d=np.stack(d['kp2d'])[order], kp_conf=np.stack(d['kp_conf'])[order],
             euler=meta.get('mhr_euler_convention', 'xyz'), weight=weights.get(cam_no, 1.0), holdout=holdout)
     return {'seq': seq, 'cam': cam, 'batch': batch, 'session': session, 'meta': meta, 'tracks': tracks,
+            'frame_offset': off,
             'stage1': stage1_dir_for(meta, seq, args.stage1_root)}
 
 
@@ -159,7 +162,7 @@ def load_mask_rois(run: Dict[str, object]) -> None:
         for i, f in enumerate(tr.frames):
             by_frame.setdefault(int(f), []).append((tr, i))
     for f, items in sorted(by_frame.items()):
-        name = f'{f:08d}'
+        name = f'{f + run.get("frame_offset", 0):08d}'
         if name not in masks.names:
             continue
         img = Image.open(io.BytesIO(masks.read(name)))
@@ -311,6 +314,9 @@ def main() -> None:
     ap.add_argument('--start', type=int, default=0, help='first batch frame')
     ap.add_argument('--num-frames', type=int, default=None)
     ap.add_argument('--extrinsics', nargs='*', default=[], help="replace a camera's extrinsics: cam12=<rvec/tvec json>")
+    ap.add_argument('--frame-offset', nargs='*', default=[],
+                    help='per camera, its own frame number minus the common one (the first input\'s): cam05=7. '
+                         'From the world-time CSVs; frames of that camera are shifted onto the common numbering')
     ap.add_argument('--view-weight', nargs='*', default=[], help='keypoint/silhouette weight per camera: cam12=0.5')
     ap.add_argument('--holdout', nargs='*', default=[], help='cameras evaluated but not fitted (leave-one-out)')
     ap.add_argument('--exclude', nargs='*', default=[], help='person/camera pairs left out: cam12_batch01:14')
