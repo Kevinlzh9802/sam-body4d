@@ -26,7 +26,7 @@
 #   -- <rsync args>      passed on to rsync
 set -euo pipefail
 
-HOST="${SB4D_DAIC_HOST:-login.daic.tudelft.nl}"
+HOST="${SB4D_DAIC_HOST:-zli33@daic02.hpc.tudelft.nl}"
 REMOTE=/tudelft.net/staff-umbrella/DEEF/COSILab/keypoints
 DEST=/home/zonghuan/tudelft/data/COSILab/keypoints_new_ex
 LABELS="stage3_height"
