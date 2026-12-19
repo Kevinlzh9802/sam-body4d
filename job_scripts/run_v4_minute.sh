@@ -21,7 +21,8 @@ deps() { local IFS=:; echo "$*"; }
 G=()
 for c in 1 3 5; do
   in=(); [ "$c" = 5 ] && in=(-in "$BF/cam05/sam3_output_json")
-  G+=("$(bash job_scripts/backfill.sh -step backfill -cam "$c" -b 1 -segments 8-16 -agree 0 ${in[@]+"${in[@]}"} \
+  # backfill.sh writes only under $MV_ROOT/mask_backfill (MV_ROOT = its default, the sam-body4d folder)
+  G+=("$(env -u SB4D_MV_ROOT bash job_scripts/backfill.sh -step backfill -cam "$c" -b 1 -segments 8-16 -agree 0 ${in[@]+"${in[@]}"} \
         -py "--consistency" -out "$BF/mv/stage1_fit" -sbatch "$X --mem=64G --time=8:00:00" 2>&1 | jid)")
 done
 echo "gap-fill: ${G[*]}"

@@ -153,6 +153,7 @@ class Track:
     end_frame: Optional[int] = None   # local frame where the track was stopped (not written)
     last_nonempty: Optional[int] = None
     merged: set = field(default_factory=set)   # forward ids found holding this person right at the prompt
+    forward_end: Optional[str] = None           # mid-clip prompts: how the forward part from the prompt ended
 
 
 def track_backward(
@@ -330,7 +331,9 @@ def backfill_sequence(
             if nseg is not None else set()
         chained = {a: v for a, v in carried.items() if a not in here.values()
                    and (a not in there.values() or a in mid_next)}
-        new_actual = sorted(set(there.values()) - set(here.values()))
+        # -2 (a person in the frame, kept for occlusion only) is never filled: a -2 prompt that drifted onto someone
+        # would take that person's pixels
+        new_actual = sorted(set(there.values()) - set(here.values()) - {-2})
         rec['next_segment'] = nseg['segment_key']
         rec['new_people'] = new_actual
         if chained:
@@ -411,12 +414,26 @@ def backfill_sequence(
             grp = {a: j for a, j in jobs.items() if int(j['prompt_frame']) == pfr}
             pr = {}
             for a, j in grp.items():
-                m = (pmask == a2c_there[a]) if pfr >= L else (forward(pfr) == int(j['cid']))
+                if j.get('mask_png'):   # a mid-clip prompt (not in the Stage 1 tracker run): its label PNG
+                    lab = np.array(Image.open(j['mask_png']))
+                    m = lab == int(j['mask_value'])
+                    if m.shape != (H, W):
+                        m = np.array(Image.fromarray(m.astype(np.uint8) * 255).resize((W, H), Image.NEAREST)) > 0
+                else:
+                    m = (pmask == a2c_there[a]) if pfr >= L else (forward(pfr) == int(j['cid']))
                 if m.sum() >= cfg.min_area:
                     pr[a] = m
             if pr:
-                tracks.update(track_backward(predictor, folder, min(pfr, L), pr, forward, cfg,
-                                             stop_at={a: int(grp[a]['stop_frame']) for a in pr}, passable=passable))
+                tb = track_backward(predictor, folder, min(pfr, L), pr, forward, cfg,
+                                    stop_at={a: int(grp[a]['stop_frame']) for a in pr}, passable=passable)
+                mid = {a: m for a, m in pr.items() if grp[a].get('why') == 'mid_clip_prompt' and pfr < L}
+                if mid:
+                    tf = track_backward(predictor, folder, pfr, mid, forward, cfg, passable=passable, reverse=False)
+                    for a, m in mid.items():
+                        tb[a].frames[pfr] = np.packbits(m)
+                        tb[a].frames.update({f: v for f, v in tf[a].frames.items() if f < L})
+                        tb[a].forward_end = tf[a].end_reason
+                tracks.update(tb)
 
         # agreement check: people in both k and k+1, tracked backward without the stop rule, IoU vs forward masks
         if check_ids:
@@ -480,7 +497,7 @@ def backfill_sequence(
             earliest = unpack(t.frames[first - f0], (H, W))
             info = {'consecutive_id': c, 'actual_id': a, 'first_frame': first, 'last_frame': last,
                     'n_frames': len(t.frames), 'prompt': 'mask', 'prompt_area': t.prompt_area,
-                    'chain_depth': depth, 'why': job['why'] if job else 'new_person',
+                    'chain_depth': depth, 'why': job['why'] if job else 'new_person', 'forward_end': t.forward_end,
                     'merged_with': sorted(c2a_new.get(int(x), int(x)) for x in t.merged),
                     'end_reason': t.end_reason, 'end_frame': None if t.end_frame is None else f0 + t.end_frame,
                     'edge_distance_at_first_frame': edge_distance(earliest),

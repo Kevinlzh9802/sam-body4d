@@ -657,8 +657,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
             image=image,
             point_inputs=None,
             mask_inputs=mask_inputs,
-            gt_masks=None,
-            frames_to_add_correction_pt=[],
+            # (gt_masks / frames_to_add_correction_pt of the SAM-2 interface are gone from track_step)
             output_dict={
                 "cond_frame_outputs": {},
                 "non_cond_frame_outputs": {},

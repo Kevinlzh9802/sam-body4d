@@ -159,6 +159,19 @@ def main() -> None:
     ap.add_argument('--sub-frame', type=int, default=0, metavar='T',
                     help='match at frame T of each clip (with a fit of that moment, --mvfit) and add prompts, with '
                          '"frame": T, only for people not prompted yet in the clip JSON (run after the frame-0 match)')
+    ap.add_argument('--sub-shift', type=float, default=0.35, help='mid-clip prompts: largest shift (body widths)')
+    ap.add_argument('--sub-ratio', type=float, default=1.3, help='mid-clip prompts: largest size ratio either way')
+    ap.add_argument('--sub-min-px', type=int, default=1500, help='mid-clip prompts: fewest mask pixels')
+    ap.add_argument('--min-kept', type=float, default=0.4,
+                    help='drop a mask prompt that keeps less than this fraction of its detection after nearer people '
+                         'are painted over it (a head or shoulder left over)')
+    ap.add_argument('--frame-offset', type=int, default=0,
+                    help='this camera\'s clip frame minus the fit\'s frame for the same moment (cam05: 7); prompt '
+                         'times are moved by it, with --mvfit-pattern and --skip-frame0')
+    ap.add_argument('--skip-frame0', action='store_true',
+                    help='with --mvfit-pattern: keep the clip JSONs\' frame-0 prompts (manual boxes of the annotated '
+                         'cameras); frame 0 is only matched for the report (who is in view), prompts are added at '
+                         '--sub-frames')
     ap.add_argument('--floor-snap', type=float, default=None, metavar='CM',
                     help='bodies fitted from one camera: move each along that camera\'s viewing ray until its lowest '
                          'vertex is CM above the floor (one camera fixes the direction, not the depth; feet must be on '
@@ -183,14 +196,18 @@ def main() -> None:
     if args.mvfit_pattern:
         import copy
         subs = [0] + [int(t) for t in args.sub_frames.split(',') if t]
+        N = args.frame_offset
+        args.prompt_times = [0] + [t + N for t in subs[1:]]
         for s in parse_range(args.segments, cc.BATCH_FRAMES // SEG_FRAMES):
             for T in subs:
                 fit = args.mvfit_pattern.format(f=(s - 1) * SEG_FRAMES + T)
                 if not os.path.isdir(fit):
                     print(f'[WARN] no fit {fit}: segment {s} frame {T} skipped', flush=True)
                     continue
+                if T == 0 and N and not args.skip_frame0:
+                    raise SystemExit('[ERROR] --frame-offset needs --skip-frame0 (frame 0 has no fit)')
                 a = copy.copy(args)
-                a.mvfit, a.segments, a.sub_frame = fit, str(s), T
+                a.mvfit, a.segments, a.sub_frame, a.is_frame0 = fit, str(s), T + N, T == 0
                 run(a)
         return
     run(args)
@@ -257,7 +274,10 @@ def run(args) -> None:
         key = f'cam{args.cam:02d}_seg{s:03d}'
         src = os.path.join(adir, f'{key}.json')
         prev_shapes = []
-        if T:
+        zero = getattr(args, 'is_frame0', T == 0)
+        report_only = zero and getattr(args, 'skip_frame0', False)
+        prompt_times = getattr(args, 'prompt_times', [0, T])
+        if T or report_only:
             if not os.path.exists(src):
                 raise SystemExit(f'[ERROR] {src}: --sub-frame needs the frame-0 match first')
             prev_shapes = json.load(open(src))['shapes']
@@ -266,7 +286,7 @@ def run(args) -> None:
             shutil.copy2(src, os.path.join(pdir, f'{key}.json'))
         people = []
         for b in bodies:
-            r = b.rows([f0])
+            r = b.rows([f0 - args.frame_offset])
             if r[0] < 0:
                 continue
             V, _ = b.floor_points(head_pose, r, device)
@@ -346,10 +366,13 @@ def run(args) -> None:
                           f'vis {vis[pid]:.2f} det {j} {db.astype(int).tolist()} e {e:.3f} ratio {ratio:.2f} iou {ov:.2f} ok {ok}')
                 if ok and 1 / args.size_ratio <= ratio <= args.size_ratio:
                     pairs.append((e + abs(np.log(ratio)) + args.w_overlap * (1.0 - ov), pid, j, dist, ratio))
-        pairs.sort(key=lambda x: x[0])
+        # real people first; -2 proxies (occlusion only) only get detections nobody claims, and only close ones
+        pairs.sort(key=lambda x: (x[1] <= M2_BASE, x[0]))
         used_p, used_d, matches = set(), set(), {}
         for cost, pid, j, dist, ratio in pairs:
             if pid in used_p or j in used_d:
+                continue
+            if pid <= M2_BASE and dist > args.tight:
                 continue
             used_p.add(pid)
             used_d.add(j)
@@ -373,6 +396,17 @@ def run(args) -> None:
             if T and (pid in have or pid <= M2_BASE):
                 continue   # already prompted in this clip: it only claimed its detection
             j, cost, dist, ratio = matches[pid]
+            if T and (dist > args.sub_shift or not 1 / args.sub_ratio <= ratio <= args.sub_ratio):
+                skipped[pid] = {'reason': 'weak match for a mid-clip prompt', 'kind': kind, 'shift': round(dist, 3),
+                                'size_ratio': round(ratio, 3)}
+                continue
+            stop = None
+            if T:   # the backward fill of this prompt stops at the last earlier prompt time the body was out of view
+                for T2 in [t for t in prompt_times if t < T][::-1]:
+                    sk = report['segments'].get(key if T2 == 0 else f'{key}@{T2}', {}).get('skipped', {})
+                    if sk.get(str(pid), {}).get('reason') == 'hidden or outside':
+                        stop = T2
+                        break
             db = dets[j]['robust_box'] if args.mask_geometry else dets[j]['box']
             pw, ph = (db[2] - db[0]) * args.pad, (db[3] - db[1]) * args.pad
             b = np.clip([db[0] - pw, db[1] - ph, db[2] + pw, db[3] + ph], 0, [W, H, W, H]) / args.image_scale
@@ -381,27 +415,32 @@ def run(args) -> None:
                            'shape_type': 'rectangle', 'visible_fraction': round(vis[pid], 3),
                            **({'mask_png': mname, 'mask_value': mvalue[pid]} if args.mask_prompts else {}),
                            **({'frame': T} if T else {}),
+                           **({'fill_stop': stop} if stop is not None else {}),
                            'match': {'kind': kind, 'cost': round(cost, 3), 'shift': round(dist, 3),
                                      'size_ratio': round(ratio, 3), 'det_score': round(dets[j]['score'], 3)}})
             seg_rep['people'][name if pid > M2_BASE else f'-2#{M2_BASE - pid}'] = shapes[-1]['match']
         seg_rep['skipped'] = {('-2#%d' % (M2_BASE - p) if p <= M2_BASE else str(p)): v for p, v in skipped.items()}
         seg_rep['unmatched_detections'] = len(dets) - len(used_d)
-        if args.mask_prompts:
+        if args.mask_prompts and not report_only:
             from PIL import Image
             Image.fromarray(mlab).save(os.path.join(adir, mname))
+            det_px = {mvalue[p]: int(dets[matches[p][0]]['mask'].sum()) for p in matches}
             for sh in shapes:   # a body hidden behind a nearer one's detection keeps too little of its own mask
                 left = int((mlab == sh['mask_value']).sum())
                 sh['match']['mask_px'] = left
-            shapes = [sh for sh in shapes if sh['match']['mask_px'] >= 100]
-        new_here = sorted(sh['label'] for sh in shapes)
-        shapes = prev_shapes + shapes
-        with open(src, 'w') as fh:
-            json.dump({'shapes': shapes, 'imageWidth': round(W / args.image_scale),
-                       'imageHeight': round(H / args.image_scale), 'batch_frame': f0 - T,
-                       'source': f'scripts/match_prompts.py: {os.path.abspath(args.mvfit)} snapped to SAM-3 "person" '
-                                 f'detections'}, fh, indent=1)
+                sh['match']['mask_kept'] = round(left / max(1, det_px[sh['mask_value']]), 3)
+            shapes = [sh for sh in shapes if sh['match']['mask_px'] >= (args.sub_min_px if T else 100)
+                      and sh['match']['mask_kept'] >= args.min_kept]
+        new_here = sorted(sh['label'] for sh in shapes) if not report_only else []
+        shapes = prev_shapes + (shapes if not report_only else [])
+        if not report_only:
+            with open(src, 'w') as fh:
+                json.dump({'shapes': shapes, 'imageWidth': round(W / args.image_scale),
+                           'imageHeight': round(H / args.image_scale), 'batch_frame': f0 - T,
+                           'source': f'scripts/match_prompts.py: {os.path.abspath(args.mvfit)} snapped to SAM-3 '
+                                     f'"person" detections'}, fh, indent=1)
         seg_rep['new_prompts'] = new_here
-        report['segments'][key if not T else f'{key}@{T}'] = seg_rep
+        report['segments'][key if zero else f'{key}@{T}'] = seg_rep
         n_skip = {k: v['reason'] for k, v in seg_rep['skipped'].items()}
         print(f'[INFO] {key}' + (f' frame {T}' if T else '') + f': {len(dets)} detections, {len(new_here)} new prompts '
               f'{new_here}; left out {n_skip}', flush=True)

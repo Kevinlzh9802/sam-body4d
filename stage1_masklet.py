@@ -111,6 +111,10 @@ def load_annotation_json(
         actual_pid = int(label) if not isinstance(label, int) else label
         x, y, w, h = _points_to_bbox_xywh(item.get("points", []))
         entry = {"real_id": actual_pid, "x": x, "y": y, "w": w, "h": h}
+        if item.get("frame"):
+            entry["frame"] = int(item["frame"])   # prompt at this frame of the clip (scripts/match_prompts.py --sub-frames)
+        if item.get("fill_stop") is not None:
+            entry["fill_stop"] = int(item["fill_stop"])   # the fit had the person out of view at this frame
         if item.get("mask_png"):
             # mask prompt (scripts/match_prompts.py --mask-prompts): pixels == mask_value of a label PNG next to the
             # JSON; used instead of the box
@@ -253,6 +257,8 @@ def process_single_segment(
     out_obj_ids: List[int] = []
     mask_ids: List[int] = []
     first_frame: Dict[int, int] = {}
+    fill_stop: Dict[int, int] = {}
+    late_prompt: Dict[int, Dict[str, Any]] = {}
     for i, bbox_entry in enumerate(seg_bbox_entries):
         actual_pid = int(bbox_entry.get("real_id", 0))
         consecutive_id = i + 1
@@ -270,11 +276,19 @@ def process_single_segment(
         rel_box = bbox_xywh_to_rel([x, y, w, h], seg_w, seg_h)
         pf = int(bbox_entry.get("frame", 0))
         first_frame[int(consecutive_id)] = pf
+        if "fill_stop" in bbox_entry:
+            fill_stop[int(consecutive_id)] = int(bbox_entry["fill_stop"])
         print(
             f"  Consecutive ID {consecutive_id} (actual PID {actual_pid}) "
             f"at local frame {pf} (global {frame_offset + pf})"
             + (" (mask prompt)" if bbox_entry.get("mask_png") else "")
         )
+        if pf > 0:
+            # SAM-3 treats a prompted frame as a conditioning frame for every object, so a prompt here would store
+            # everyone else as absent: people prompted after frame 0 are tracked by the gap-fill instead (backward to
+            # where they came in, forward to the end of the clip, in their own tracker run)
+            late_prompt[int(consecutive_id)] = {k: bbox_entry[k] for k in ("mask_png", "mask_value") if k in bbox_entry}
+            continue
         if bbox_entry.get("mask_png"):
             lab = np.array(Image.open(bbox_entry["mask_png"]))
             pm = lab == int(bbox_entry["mask_value"])
@@ -309,7 +323,7 @@ def process_single_segment(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    late = {c: f for c, f in first_frame.items() if f > 0}
+    late = {c: (f, fill_stop.get(c, -1), late_prompt.get(c, {})) for c, f in first_frame.items() if f > 0}
     return vis_frames, num_saved, seg_c2a, late
 
 
@@ -552,8 +566,9 @@ def main():
             "frame_end": cumulative_frame_offset + num_saved - 1,
             "consecutive_to_actual": {str(k): v for k, v in seg_c2a.items()},
             # people prompted after frame 0: the gap-fill tracks them backward from their prompt
-            **({"consistency_fill": [{"id": seg_c2a[c], "cid": c, "prompt_frame": f, "stop_frame": -1,
-                                      "override": [], "why": "mid_clip_prompt"} for c, f in sorted(late.items())]}
+            **({"consistency_fill": [{"id": seg_c2a[c], "cid": c, "prompt_frame": f, "stop_frame": st,
+                                      "override": [], "why": "mid_clip_prompt", **pr}
+                                     for c, (f, st, pr) in sorted(late.items()) if pr.get("mask_png")]}
                if late else {}),
         })
         cumulative_frame_offset += seg_total_frames

@@ -118,16 +118,21 @@ def find_repairs(arc: MaskArchive, cfg: ConsistencyConfig, next_arc: Optional[Ma
         return None if c is None else _pos(stats[k], stats[k].area.shape[0] - 1, c)
 
     def next_prompt(k, a):
-        """(segment index, position) of the next clip start (k+1 or k+2) where `a` is prompted."""
+        """(segment index, position) of the next clip start (k+1 or k+2) where `a` has a mask (people prompted only
+        later in a clip are listed there without one)."""
         for j in (k + 1, k + 2):
             if j <= n and cid_of(j, a) is not None:
-                return j, start_pos(j, a)
+                p = start_pos(j, a)
+                if p is not None:
+                    return j, p
         return None, None
 
     def prev_end(k, a):
         for j in (k - 1, k - 2):
             if j >= 0 and cid_of(j, a) is not None:
-                return j, end_pos(j, a)
+                p = end_pos(j, a)
+                if p is not None:
+                    return j, p
         return None, None
 
     rep: Dict = {'config': cfg.__dict__, 'wrong_prompt': [], 'takeover': [], 'cut_track': [],
@@ -153,7 +158,19 @@ def find_repairs(arc: MaskArchive, cfg: ConsistencyConfig, next_arc: Optional[Ma
             j_out = ok(p_out) and ok(s_next) and _far(p_out, s_next) > cfg.jump
             if j_in and j_out:
                 relabelled.add(c)
-                rep['wrong_prompt'].append({'seg': k, 'segment_key': s['segment_key'], 'cid': c, 'id': a,
+                # whose track does this mask continue? someone not prompted in this clip whose previous-clip end or
+                # next-clip start lies where this mask starts or ends; else -2 (occlusion only)
+                now, best = -2, None
+                ids_here = set(c2a.values())
+                cands = {v for j in (k - 1, k + 1) if 0 <= j < n and stats[j] is not None
+                         for v in seg_c2a(segs[j]).values()} - ids_here - {-2}
+                for b_ in cands:
+                    for q, p_ in ((prev_end(k, b_)[1], p_in), (next_prompt(k, b_)[1], p_out)):
+                        if ok(q) and ok(p_):
+                            d = _far(q, p_)
+                            if d <= cfg.jump and (best is None or d < best):
+                                now, best = b_, d
+                rep['wrong_prompt'].append({'seg': k, 'segment_key': s['segment_key'], 'cid': c, 'id': a, 'now': now,
                                             'start': [round(p_in[0]), round(p_in[1])],
                                             'prev_end': [round(e_prev[0]), round(e_prev[1])],
                                             'next_start': [round(s_next[0]), round(s_next[1])]})
@@ -206,7 +223,8 @@ def find_repairs(arc: MaskArchive, cfg: ConsistencyConfig, next_arc: Optional[Ma
                     rep['cut_track'].append({'seg': k, 'segment_key': s['segment_key'], 'id': a, 'last_frame': last,
                                              'fill': {'id': a, 'cid': c, 'prompt_frame': L, 'stop_frame': last,
                                                       'override': [], 'why': 'cut_track'}})
-    log(f'[INFO] repairs: {len(rep["wrong_prompt"])} wrong prompts relabelled -2, '
+    log(f'[INFO] repairs: {len(rep["wrong_prompt"])} wrong prompts relabelled '
+        f'({sum(w["now"] != -2 for w in rep["wrong_prompt"])} to the id they continue, the rest -2), '
         f'{sum("fill" in t for t in rep["takeover"])}/{len(rep["takeover"])} takeovers to re-track, '
         f'{len(rep["cut_track"])} cut tracks to fill, {len(rep["boundary_single"])} one-sided jumps (reported only)')
     return rep
@@ -218,8 +236,9 @@ def apply_repairs(arc: MaskArchive, rep: Dict, seq_out: str) -> None:
     os.makedirs(seq_out, exist_ok=True)
     segs = json.loads(json.dumps(arc.segments))
     for w in rep['wrong_prompt']:
-        segs[w['seg']]['consecutive_to_actual'][str(w['cid'])] = -2
-        segs[w['seg']].setdefault('consistency', []).append({'wrong_prompt': w['id'], 'cid': w['cid'], 'now': -2})
+        now = w.get('now', -2)
+        segs[w['seg']]['consecutive_to_actual'][str(w['cid'])] = now
+        segs[w['seg']].setdefault('consistency', []).append({'wrong_prompt': w['id'], 'cid': w['cid'], 'now': now})
     for kind in ('takeover', 'cut_track'):
         for t in rep[kind]:
             if 'fill' in t:
