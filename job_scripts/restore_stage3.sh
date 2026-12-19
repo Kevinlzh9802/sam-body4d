@@ -13,13 +13,14 @@
 #
 # Options:
 #   -src <path>          default: /tudelft.net/staff-umbrella/DEEF/COSILab/.snapshot/bu_tudelft_hourly.2026-12-08_1210/keypoints
-#   -dest <path>         default: /tudelft.net/staff-umbrella/DEEF/COSILab/keypoints_restored
+#   -dest <path>         default: /tudelft.net/staff-umbrella/neon/cosilab_project/data_temp/keypoints/keypoints_restored
+#                        (not on DEEF, which is full)
 #   -labels "<a> <b>"    folder names inside each <seq>/ (default: stage3_height)
 #   -n                   list only, copy nothing
 set -euo pipefail
 
 SRC=/tudelft.net/staff-umbrella/DEEF/COSILab/.snapshot/bu_tudelft_hourly.2026-12-08_1210/keypoints
-DEST=/tudelft.net/staff-umbrella/DEEF/COSILab/keypoints_restored
+DEST=/tudelft.net/staff-umbrella/neon/cosilab_project/data_temp/keypoints/keypoints_restored
 LABELS="stage3_height"
 DRY=0
 while [[ $# -gt 0 ]]; do

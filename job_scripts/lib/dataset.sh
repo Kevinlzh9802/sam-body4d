@@ -21,9 +21,10 @@
 #   STAGE1_DIR  $COSILAB_4TU_HOST/processed/keypoints/sam3_output
 #               (/tudelft.net/staff-umbrella/CosiLabExternal/4TU_upload/...)
 #   RAW_DIR     $COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_raw
-#   SMOOTH_DIR  /tudelft.net/staff-umbrella/DEEF/COSILab/keypoints (for now;
-#               was $COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_smoothed;
-#               SB4D_STAGE3_OUT overrides it)
+#   SMOOTH_DIR  $COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_smoothed_new_ex
+#               (SB4D_STAGE3_OUT overrides it). Earlier outputs: .../mhr_smoothed
+#               (old extrinsics), then /tudelft.net/staff-umbrella/DEEF/COSILab/keypoints;
+#               DEEF is full, so load_dataset refuses any output dir there
 #   CAMERA_DIR  $COSILAB_PROJECT_HOST/data_temp/keypoints (intrinsics/)
 #   RIG_CALIB_DIR  $COSILAB_4TU_HOST/processed/videos/camera_calibration/idiap_params
 #               (extrinsics, recalibrated 2026-11 + cam05, see its ../README.md):
@@ -70,7 +71,7 @@ load_dataset() {
   if [ "$CLUSTER" = daic ] && [ "$DATASET" = cosilab ]; then
     STAGE1_DIR=$COSILAB_4TU_HOST/processed/keypoints/sam3_output
     RAW_DIR=$COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_raw
-    SMOOTH_DIR="${SB4D_STAGE3_OUT:-/tudelft.net/staff-umbrella/DEEF/COSILab/keypoints}"
+    SMOOTH_DIR="${SB4D_STAGE3_OUT:-$COSILAB_PROJECT_HOST/data_temp/keypoints/mhr_smoothed_new_ex}"
     CAMERA_DIR=$COSILAB_PROJECT_HOST/data_temp/keypoints
     RIG_CALIB_DIR=$COSILAB_4TU_HOST/processed/videos/camera_calibration/idiap_params
     # Every folder Stage 2/3 use is mounted below; $DATA_ROOT
@@ -86,6 +87,18 @@ load_dataset() {
       *) EXTRA_BINDS+=("$SMOOTH_DIR:/mnt/cosilab_stage3") ;;
     esac
   fi
+
+  # DEEF is full: never write there, also not through SB4D_STAGE3_OUT or a symlink
+  local full=/tudelft.net/staff-umbrella/DEEF p
+  for p in "$SMOOTH_DIR" "$(realpath -m "$SMOOTH_DIR")"; do
+    case "$p" in
+      "$full"|"$full"/*|"$(realpath -m "$full")"|"$(realpath -m "$full")"/*)
+        echo "[ERROR] Stage 3 output dir $SMOOTH_DIR is on $full, which is full." \
+             "Unset SB4D_STAGE3_OUT or point it elsewhere." >&2
+        exit 2
+        ;;
+    esac
+  done
 }
 
 # cosilab recording sessions (two separate recordings). Within a session and
