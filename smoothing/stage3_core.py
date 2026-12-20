@@ -4,7 +4,8 @@ People with a negative real ID are left out: Stage 1's ID mapping marks people
 outside the study with -1, -2, ... (Stage 2 runs from before skipping them still
 have their params).
 
-Also drop_mesh_vertices: the --no-vertices clean-up of a Stage 3 output.
+Also drop_mesh_vertices: the --no-vertices clean-up of stage3_multiview.py
+(stage3_mhr.py --no-vertices never writes them).
 """
 
 from __future__ import annotations

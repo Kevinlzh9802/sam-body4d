@@ -39,7 +39,8 @@
 #   -no-video                    no reproj_overlay.mp4
 #   -no-vertices                 npz without the mesh vertices (keypoints, cam_t,
 #                                frame_names only: MBs instead of GBs per person);
-#                                removed after the video, which still shows the meshes.
+#                                they are never written to disk, not even temporarily;
+#                                the video still shows the meshes.
 #                                Not with -camera (the multi-view step needs them)
 #   -camera-space                export in camera space even with extrinsics
 #   -camera                      = -no-ground -camera-space -no-video, into

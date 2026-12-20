@@ -18,11 +18,12 @@ whole frames x people grid):
                 ``keypoints`` (T_p, 70, 3) float32, ``faces``, ``frame_names``),
                 in world coordinates (world units, cm by default) with extrinsics,
                 else camera space (m); ``cam_t`` (T_p, 3) is the camera-space
-                translation (m) of the person's local mesh. --no-vertices: once
-                the plots and the video are made, ``vertices`` and ``faces`` are
-                removed again (they are the GBs; the rest is a few MB). Such an
-                output cannot be the input of stage3_multiview.py or
-                scripts/view_stage3.py.
+                translation (m) of the person's local mesh. --no-vertices: without
+                ``vertices`` and ``faces`` (they are the GBs; the rest is a few
+                MB). They are never written to disk, not even temporarily (storage
+                snapshots would keep them): the video's silhouettes are made
+                while the person's mesh is in memory. Such an output cannot be
+                the input of stage3_multiview.py or scripts/view_stage3.py.
 
 Steps 1, 3 and 4 can be switched off (--no-smooth, --no-mask-reproj, --no-ground)
 to compare. Plots: diagnostics/ (raw pred_cam_t), reproj_overlay/ (final meshes
@@ -54,7 +55,7 @@ from smoothing.feet_z_plot import plot_body_landmarks_z, plot_feet_z_from_stage3
 from smoothing.ground_plane_opt import GroundOptConfig, load_extrinsics_json, optimize_ground_ray_scale
 from smoothing.mask_reproj_opt import MaskReprojOptConfig, load_masks_for_sequence, optimize_mask_reprojection
 from smoothing.reproj_overlay_plot import plot_reproj_overlays_from_stage3
-from smoothing.stage3_core import drop_mesh_vertices, stack_frames_to_tensors
+from smoothing.stage3_core import stack_frames_to_tensors
 from smoothing.temporal import SmoothConfig, person_runs, smooth_mhr_params
 from utils.camera_utils import adjust_K, read_camera_intrinsics_new
 from utils.extract_mesh_ground_info import run_extract_ground_info
@@ -65,7 +66,7 @@ from utils.plot_mesh_heights import plot_mesh_heights
 from utils.zip_utils import cleanup_extracted_dir, make_extract_root, resolve_archive_dir
 from scripts.diagnose_pred_cam_t import run_diagnostics as run_pred_cam_t_diagnostics
 from scripts.make_ground_extrinsics import floor_extrinsic_file
-from scripts.render_overlay_video import render_overlay_video
+from scripts.render_overlay_video import MeshLayers, render_overlay_video
 from scripts.view_stage3 import is_idiap_extrinsic
 
 MHR_KEYS = ("global_rot", "body_pose", "hand", "scale", "shape", "face")
@@ -166,7 +167,7 @@ def main() -> None:
                     help="Frames between reprojection overlays (reproj_overlay/); 0 = none")
     ap.add_argument("--no-video", action="store_true", help="No reprojection overlay video (reproj_overlay.mp4)")
     ap.add_argument("--no-vertices", action="store_true",
-                    help="Keep only keypoints / cam_t / frame_names in the npz (vertices dropped after the video)")
+                    help="Only keypoints / cam_t / frame_names in the npz; the vertices are never written to disk")
     # 1. smoothing
     ap.add_argument("--no-smooth", action="store_true")
     ap.add_argument("--smooth-sigma-pose", type=float, default=SmoothConfig.sigma_pose,
@@ -296,6 +297,13 @@ def main() -> None:
     overlay_verts = FrameSubset()
     heights: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
     summary: Dict[str, Any] = {"mask_reproj": {}, "ground": {}}
+    # --no-vertices: the video's silhouettes are made in the loop, from the meshes in memory
+    layers: Optional[MeshLayers] = None
+    if args.no_vertices and not args.no_video:
+        try:
+            layers = MeshLayers(out_dir, stage1_dir)
+        except Exception as e:
+            print(f"[WARN] Overlay video: no mesh silhouettes, skeletons only: {e}")
     params = {k: mhr[k].view(T, N, -1) for k in MHR_KEYS if k in mhr}
     if extr is not None:
         R_np = extr.R.cpu().numpy().astype(np.float32)
@@ -355,9 +363,16 @@ def main() -> None:
         k_cam = (j3d + t_cpu[:, None, :]).numpy()
         v_out = v_world if export_world else v_cam.numpy()
         k_out = (k_cam * ws - t_np) @ R_np if export_world else k_cam
-        np.savez_compressed(os.path.join(mesh_dir, f"{oid}.npz"), vertices=v_out.astype(np.float32, copy=False),
-                            keypoints=k_out.astype(np.float32, copy=False), cam_t=t_cpu.numpy(),
-                            faces=faces_np, frame_names=np.array([frame_names[t] for t in idx]))
+        v_out, k_out = v_out.astype(np.float32, copy=False), k_out.astype(np.float32, copy=False)
+        names_p = [frame_names[t] for t in idx]
+        mesh = {} if args.no_vertices else {"vertices": v_out, "faces": faces_np}
+        np.savez_compressed(os.path.join(mesh_dir, f"{oid}.npz"), keypoints=k_out, cam_t=t_cpu.numpy(),
+                            frame_names=np.array(names_p), **mesh)
+        if layers is not None:
+            try:
+                layers.add(oid, names_p, k_out, v_out, faces_np)
+            except Exception as e:
+                print(f"[WARN] Overlay video: person {oid} as a skeleton only: {e}")
 
         cam_t[idx_t, si] = t_cpu
         j3d_all[idx_t, si] = j3d
@@ -368,7 +383,7 @@ def main() -> None:
     del estimator, head_pose, masks
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    print(f"[INFO] Exported meshes to {mesh_dir}")
+    print(f"[INFO] Exported {'keypoints (no vertices)' if args.no_vertices else 'meshes'} to {mesh_dir}")
     with open(os.path.join(out_dir, "stage3_opt_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
@@ -419,12 +434,9 @@ def main() -> None:
         print(f"[INFO] Skipping reproj overlay: images dir not found ({images_dir!r})")
     if not args.no_video:
         try:
-            render_overlay_video(out_dir, stage1_dir=stage1_dir)
+            render_overlay_video(out_dir, stage1_dir=stage1_dir, layers=layers.people if layers else None)
         except Exception as e:
             print(f"[WARN] Overlay video failed: {e}")
-    if args.no_vertices:
-        freed = drop_mesh_vertices(out_dir)
-        print(f"[INFO] --no-vertices: removed the vertices from {mesh_dir} ({freed / 2**30:.2f} GiB)")
 
     # Archives extracted in place next to the raw file (a temp extract_root is removed at exit)
     if extract_root is None:

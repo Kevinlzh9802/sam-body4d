@@ -13,7 +13,8 @@ the intrinsics and the Stage 1 folder (images(.zip), masks(.zip),
 id_mapping.json; archives are read in place). The video covers the frames from
 the first to the last frame with a mesh. A person has the same colour in every
 camera's video and in scripts/view_stage3.py. An output without vertices
-(--no-vertices) gets the skeletons only.
+(--no-vertices) gets the skeletons only, unless the silhouettes were made while
+the meshes were in memory (MeshLayers; stage3_mhr.py --no-vertices does).
 
 Called at the end of stage3_mhr.py and, per camera, stage3_multiview.py
 (--no-video there to skip). To (re)make videos by hand:
@@ -30,7 +31,7 @@ import sys
 import time
 import zipfile
 from multiprocessing import get_context
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -48,6 +49,7 @@ from utils.camera_utils import adjust_K, read_camera_intrinsics_new
 from utils.id_mapping import find_segment_for_frame, load_segment_id_mappings
 
 VIDEO_NAME = "reproj_overlay.mp4"
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
 KP_ROW = {k: i for i, k in enumerate(PRIMARY_KPS)}
 # Per person and frame: silhouette contours (int16 pixels) and the primary joints'
 # pixels (NaN behind the camera)
@@ -99,13 +101,27 @@ def stage1_dir_of(stage3_dir: str, opts: Dict[str, str]) -> str:
     return os.path.dirname(opts.get("raw", stage3_dir))
 
 
-def _person_layers(job) -> Tuple[int, Dict[str, Layer]]:
-    """Pass 1, one person (worker process): silhouette and joints per frame."""
-    path, pid, K, to_cam, h, w, chunk = job
-    with np.load(path) as z:
-        names = [str(n) for n in z["frame_names"]]
-        kps = z["keypoints"][:, list(PRIMARY_KPS)].astype(np.float64) if "keypoints" in z.files else None
-        faces = z["faces"] if "vertices" in z.files else None  # None: --no-vertices output
+def _overlay_geometry(opts: Dict[str, str], images: Stage1Frames):
+    """(K, to_cam, h, w) of a Stage 3 output: intrinsics at the image size, the export
+    space -> camera transform (R, t, world scale; None for a camera-space export)."""
+    K, _ = read_camera_intrinsics_new(opts["camera_intrinsics_json"])
+    K = adjust_K(K, scale=float(opts.get("camera_scale", 0.5)))
+    to_cam = None
+    if opts.get("export_camera_space") != "True" and opts.get("extrinsics_json", "None") != "None":
+        e = load_extrinsics_json(opts["extrinsics_json"], device=torch.device("cpu"))
+        to_cam = (e.R.numpy().astype(np.float64), e.t.numpy().reshape(1, 3).astype(np.float64),
+                  float(opts.get("world_scale", 100.0)))
+    first = cv2.imdecode(np.frombuffer(images.read(next(iter(images.names))), np.uint8), cv2.IMREAD_COLOR)
+    h, w = first.shape[:2]
+    return K, to_cam, h, w
+
+
+def _layers(names: List[str], kps: Optional[np.ndarray], blocks: Optional[Iterable[np.ndarray]],
+            faces: Optional[np.ndarray], K: np.ndarray, to_cam, h: int, w: int) -> Dict[str, Layer]:
+    """Silhouette and joints of one person in the frames *names*, from the exported
+    keypoints (T, 70, 3) and blocks of vertex rows (None: the skeleton only)."""
+    if kps is not None:
+        kps = kps[:, list(PRIMARY_KPS)].astype(np.float64)
     if to_cam is not None:  # world (world units) -> camera (m): x_cam = (R x + t) / ws
         R, t, ws = to_cam
         if kps is not None:
@@ -118,11 +134,11 @@ def _person_layers(job) -> Tuple[int, Dict[str, Layer]]:
             uv[front] = _project(K, kps[i, front])
         return uv
 
-    if faces is None:  # the skeleton only
-        return pid, {n: ([], joints(i)) for i, n in enumerate(names)}
+    if blocks is None:
+        return {n: ([], joints(i)) for i, n in enumerate(names)}
     layers: Dict[str, Layer] = {}
     i = 0
-    for block in iter_npz_rows(path, "vertices", chunk):
+    for block in blocks:
         block = block.astype(np.float64)
         if to_cam is not None:
             block = (block @ R.T + t) / ws
@@ -131,7 +147,63 @@ def _person_layers(job) -> Tuple[int, Dict[str, Layer]]:
             cnts, _ = cv2.findContours(sil, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
             layers[names[i]] = ([c.astype(np.int16) for c in cnts], joints(i))
             i += 1
-    return pid, layers
+    return layers
+
+
+def _person_layers(job) -> Tuple[int, Dict[str, Layer]]:
+    """Pass 1, one person's npz (worker process)."""
+    path, pid, K, to_cam, h, w, chunk = job
+    with np.load(path) as z:
+        names = [str(n) for n in z["frame_names"]]
+        kps = z["keypoints"] if "keypoints" in z.files else None
+        faces = z["faces"] if "vertices" in z.files else None  # None: --no-vertices output
+    blocks = iter_npz_rows(path, "vertices", chunk) if faces is not None else None
+    return pid, _layers(names, kps, blocks, faces, K, to_cam, h, w)
+
+
+# The person MeshLayers.add works on; its forked workers inherit it without a copy
+_IN_MEMORY: Optional[tuple] = None
+
+
+def _in_memory_layers(rows: Tuple[int, int]) -> Dict[str, Layer]:
+    a, b = rows
+    names, kps, verts, faces, geometry = _IN_MEMORY
+    return _layers(names[a:b], kps[a:b], [verts[a:b]], faces, *geometry)
+
+
+class MeshLayers:
+    """Pass 1 on meshes that are still in memory, so that their vertices need not be
+    written to disk: add() each person, then render_overlay_video(layers=.people).
+    Needs the output's stage3_run_options.txt; without Stage 1 images it does nothing
+    (there is no video then)."""
+
+    def __init__(self, stage3_dir: str, stage1_dir: str, workers: Optional[int] = None, chunk: int = 64) -> None:
+        self.people: Dict[int, Dict[str, Layer]] = {}
+        self.workers, self.chunk = workers or len(os.sched_getaffinity(0)), chunk
+        images = Stage1Frames(stage1_dir, "images", IMAGE_EXTS)
+        self.geometry = _overlay_geometry(read_run_options(stage3_dir), images) if images.names else None
+
+    def add(self, pid: int, names: List[str], keypoints: np.ndarray, vertices: np.ndarray,
+            faces: np.ndarray) -> None:
+        """One person, with the arrays as they would be exported to the npz."""
+        global _IN_MEMORY
+        if self.geometry is None:
+            return
+        rows = [(a, min(a + self.chunk, len(names))) for a in range(0, len(names), self.chunk)]
+        workers = min(len(rows), self.workers)
+        _IN_MEMORY = (names, keypoints, vertices, faces, self.geometry)
+        layers: Dict[str, Layer] = {}
+        try:
+            if workers > 1:
+                with get_context("fork").Pool(workers) as pool:
+                    for part in pool.imap(_in_memory_layers, rows):
+                        layers.update(part)
+            else:
+                for r in rows:
+                    layers.update(_in_memory_layers(r))
+        finally:
+            _IN_MEMORY = None
+        self.people[pid] = layers
 
 
 class VideoWriter:
@@ -206,14 +278,16 @@ def _draw_frame(canvas: np.ndarray, mask: Optional[np.ndarray], people: Dict[int
 
 
 def render_overlay_video(stage3_dir: str, stage1_dir: Optional[str] = None, out_path: Optional[str] = None,
-                         fps: float = 60.0, workers: Optional[int] = None, chunk: int = 256) -> Optional[str]:
+                         fps: float = 60.0, workers: Optional[int] = None, chunk: int = 256,
+                         layers: Optional[Dict[int, Dict[str, Layer]]] = None) -> Optional[str]:
     """Writes the overlay video of a Stage 3 output folder; returns its path, or
-    None when there is nothing to render (no frames or no meshes)."""
+    None when there is nothing to render (no frames or no meshes). *layers*
+    (MeshLayers.people) replaces reading the npz of the people in it."""
     t0 = time.time()
     opts = read_run_options(stage3_dir)
     stage1_dir = stage1_dir or stage1_dir_of(stage3_dir, opts)
     out_path = out_path or os.path.join(stage3_dir, VIDEO_NAME)
-    images = Stage1Frames(stage1_dir, "images", (".jpg", ".jpeg", ".png", ".bmp"))
+    images = Stage1Frames(stage1_dir, "images", IMAGE_EXTS)
     masks = Stage1Frames(stage1_dir, "masks", (".png", ".bmp"))
     mesh_dir = os.path.join(stage3_dir, "meshes_4d_individual")
     paths = {int(fn[:-4]): os.path.join(mesh_dir, fn) for fn in sorted(os.listdir(mesh_dir))
@@ -222,24 +296,17 @@ def render_overlay_video(stage3_dir: str, stage1_dir: Optional[str] = None, out_
         print(f"[INFO] Overlay video skipped: {'no meshes in ' + mesh_dir if images.names else 'no Stage 1 images in ' + stage1_dir}")
         return None
 
-    K, _ = read_camera_intrinsics_new(opts["camera_intrinsics_json"])
-    K = adjust_K(K, scale=float(opts.get("camera_scale", 0.5)))
-    to_cam = None
-    if opts.get("export_camera_space") != "True" and opts.get("extrinsics_json", "None") != "None":
-        e = load_extrinsics_json(opts["extrinsics_json"], device=torch.device("cpu"))
-        to_cam = (e.R.numpy().astype(np.float64), e.t.numpy().reshape(1, 3).astype(np.float64),
-                  float(opts.get("world_scale", 100.0)))
-    first = cv2.imdecode(np.frombuffer(images.read(next(iter(images.names))), np.uint8), cv2.IMREAD_COLOR)
-    h, w = first.shape[:2]
+    K, to_cam, h, w = _overlay_geometry(opts, images)
 
     # Pass 1: per person, silhouettes and joints (in parallel over the people)
-    jobs = [(p, pid, K, to_cam, h, w, chunk) for pid, p in paths.items()]
+    per_person = dict(layers or {})
+    jobs = [(p, pid, K, to_cam, h, w, chunk) for pid, p in paths.items() if pid not in per_person]
     workers = max(1, min(len(jobs), workers or len(os.sched_getaffinity(0))))
     if workers > 1:
         with get_context("fork").Pool(workers) as pool:
-            per_person = dict(pool.imap_unordered(_person_layers, jobs))
+            per_person.update(pool.imap_unordered(_person_layers, jobs))
     else:
-        per_person = dict(map(_person_layers, jobs))
+        per_person.update(map(_person_layers, jobs))
     by_frame: Dict[str, Dict[int, Layer]] = {}
     for pid in sorted(per_person):
         for name, layer in per_person[pid].items():
