@@ -201,6 +201,7 @@ run_in_container() {
     --env PYOPENGL_PLATFORM=osmesa
     # Print as it happens: a killed job otherwise loses its last ~8 KB of output
     --env PYTHONUNBUFFERED=1
+    --env "SB4D_SIDE_SESSION=${SB4D_SIDE_SESSION:-2}"
     "$SIF_PATH"
     python "$project/$script" "$@")
   if [ "${SB4D_DRY_RUN:-0}" = 1 ]; then

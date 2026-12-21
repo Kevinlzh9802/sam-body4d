@@ -64,8 +64,10 @@ load_mv_dirs
 [ -n "$CAM_NUM" ] && [ -n "$BATCH_SPEC" ] || die "-cam <num> -b <spec> are required"
 CAM=$(printf '%02d' "$((10#$CAM_NUM))")
 case "$CAM" in
-  01|03|05|06|08|10) [ "${SB4D_ANNOTATED_MATCH:-0}" = 1 ] || die "cam$CAM has annotations; use stage1_masklet.sh (or SB4D_ANNOTATED_MATCH=1: manual boxes + match --skip-frame0)" ;;
-  02|04|12|13|14|15) SESSION=2 ;;
+  01|03|05) SESSION=2; [ "${SB4D_ANNOTATED_MATCH:-0}" = 1 ] || die "cam$CAM has annotations; use stage1_masklet.sh (or SB4D_ANNOTATED_MATCH=1: manual boxes + match --skip-frame0)" ;;
+  06|08|10) SESSION=1; [ "${SB4D_ANNOTATED_MATCH:-0}" = 1 ] || die "cam$CAM has annotations; use stage1_masklet.sh (or SB4D_ANNOTATED_MATCH=1)" ;;
+  02|04)             SESSION=2 ;;
+  12|13|14|15)       SESSION=${SB4D_SIDE_SESSION:-2} ;;   # side cameras: both sessions, same numbers
   07|09)             SESSION=1 ;;
   *)                 die "cam$CAM is not a cosilab camera without annotations" ;;
 esac

@@ -23,10 +23,9 @@
 #   EXCLUDE_NODES  default gpu03,gpu27 (nodes that failed every job)
 #   SB4D_DRY_RUN=1 prints the sbatch commands only
 # Session 1 has no measured camera time offsets (only cam05 of session 2: +7 frames); its top cameras are taken as
-# frame-aligned.
+# frame-aligned. Its side cameras 12-15 (same numbers as session 2's) go under $BF/mv_s1.
 set -eu   # no pipefail: a launcher's exit status is judged by jid (its job id)
 BF=/tudelft.net/staff-umbrella/CaptureLab/neon/sam-body4d/mask_backfill
-MV=$BF/mv
 TU=/tudelft.net/staff-umbrella/CosiLabExternal/4TU_upload/processed/keypoints
 cd "$BF/code"
 SESSION=${SESSION:?SESSION=1 or 2}
@@ -34,12 +33,13 @@ BATCHES=${BATCHES:-1 2 3 4 5 6 7}
 STEPS=" ${STEPS:-prepare gapfill stage2 fit match stage1} "
 PARTS=${PARTS:-8}
 X="--exclude=${EXCLUDE_NODES:-gpu03,gpu27}"
+# Side cameras 12-15 have the same numbers in both sessions: session 1 gets its own root (mv_s1), so no folder clashes
 case $SESSION in
-  1) FITCAMS="6 8 10"; PROJ="7 9"; FITLIST=06,08,10; OFFS=() ;;
-  2) FITCAMS="1 3 5"; PROJ="2 4 12 13 14 15"; FITLIST=01,03,05; OFFS=(-- --frame-offset cam05=7) ;;
+  1) FITCAMS="6 8 10"; PROJ="7 9 12 13 14 15"; FITLIST=06,08,10; OFFS=(); MV=$BF/mv_s1 ;;
+  2) FITCAMS="1 3 5"; PROJ="2 4 12 13 14 15"; FITLIST=01,03,05; OFFS=(-- --frame-offset cam05=7); MV=$BF/mv ;;
   *) echo "SESSION must be 1 or 2" >&2; exit 2 ;;
 esac
-export SB4D_CODE_HOST=$BF/code SB4D_MV_ROOT=$MV SB4D_GPU=nvidia_a40
+export SB4D_CODE_HOST=$BF/code SB4D_MV_ROOT=$MV SB4D_GPU=nvidia_a40 SB4D_SIDE_SESSION=$SESSION
 export SB4D_STAGE1_DIR=$MV/stage1_fit_full SB4D_FISHEYE_RAW_NAME=mhr_raw_fisheye_full
 export SB4D_STAGE2_IMAGES_ROOTS=$TU/sam3_output:$MV/images_full
 export SB4D_MV_ANNOT_NAME=video_frame_annotations_full SB4D_MV_STAGE1_NAME=sam3_output_full

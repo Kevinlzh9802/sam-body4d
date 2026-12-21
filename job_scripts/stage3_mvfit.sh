@@ -81,7 +81,7 @@ load_mv_dirs
 [ -z "$START$NUM_FRAMES" ] || { [[ "$START" =~ ^[0-9]+$ ]] && [[ "$NUM_FRAMES" =~ ^[1-9][0-9]*$ ]]; } \
   || die "-start and -num_frames go together (non-negative integers)"
 expand_batch_spec "$BATCH_SPEC"
-if [ "$SESSION" = 1 ]; then SESSION_CAMS="06 07 08 09 10"; else SESSION_CAMS="01 02 03 04 12 13 14 15"; fi
+if [ "$SESSION" = 1 ]; then SESSION_CAMS="06 07 08 09 10 12 13 14 15"; else SESSION_CAMS="01 02 03 04 12 13 14 15"; fi
 if [ -n "$CAMS" ]; then SESSION_CAMS="${CAMS//,/ }"; fi
 
 SEQS=()

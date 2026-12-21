@@ -4,7 +4,8 @@ cameras included, plus session-frame access to raw GoPro footage for cameras wit
 
 Ported from Video-OnlineHMR lib/utils/cosilab.py (load_camera, raw_frame_table, RawVideoReader), so that both repos use
 the same calibration and world frame. World frame = the frame of camera 06 (session 1) or 01 (session 2), metres,
-OpenCV world->camera: X_c = R X_w + t. Side cameras 12-15 are processed for session 2 only (SIDE_SESSION).
+OpenCV world->camera: X_c = R X_w + t. Side cameras 12-15 exist in both sessions under the same numbers; a process
+handles one session's side cameras (SIDE_SESSION, from SB4D_SIDE_SESSION, default 2).
 
 Frames: a sequence camXX_batchYY covers session frames (YY - 1) * 18000 + [0, 18000); Stage 1 names frames by the
 batch frame (00000000.jpg ...). Stage 1 images are 960x540, half the 1920x1080 calibration resolution: use
@@ -51,7 +52,8 @@ FPS = 60000 / 1001
 BATCH_FRAMES = 18000  # each batch is 5 min of the session video
 FULL_SIZE = (1920, 1080)
 SIDE_CAMS = (12, 13, 14, 15)
-SIDE_SESSION = 2
+# Side cameras 12-15 recorded both sessions under the same numbers: one session per process, SB4D_SIDE_SESSION=1|2
+SIDE_SESSION = int(os.environ.get('SB4D_SIDE_SESSION', '2'))
 # Top cameras per session; cam05 has no extrinsics (and is a bad camera), so it never takes part.
 SESSION_TOP_CAMS = {1: (6, 7, 8, 9, 10), 2: (1, 2, 3, 4)}
 REFERENCE_CAM = {1: 6, 2: 1}  # world frame, and the world_time.csv that maps session frames to world time
@@ -223,6 +225,11 @@ def timestamp_dir(cam: int) -> str:
     session = cam_session(cam)
     sub = os.path.join(f'mingle_session_{session}', f'camera_{cam:02d}-mingle_session_{session}')
     if cam in SIDE_CAMS:
+        # session 2: Video-OnlineHMR's CSVs; session 1 only in the project's raw_data (the same raw-tag CSVs the joint
+        # calibration used, COSILab side_calib_work/timestamps)
+        for root in (SIDE_TIMESTAMP_ROOT, os.path.join(PROJECT_ROOT, 'raw_data', 'gopro_data', 'timestamps')):
+            if os.path.isdir(os.path.join(root, sub)):
+                return os.path.join(root, sub)
         return os.path.join(SIDE_TIMESTAMP_ROOT, sub)
     return os.path.join(DATA_ROOT, 'videos', 'timestamps', sub)
 
