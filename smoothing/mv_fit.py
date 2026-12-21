@@ -179,6 +179,19 @@ class FitConfig:
     best_cam_window: int = 31   # frames: the start camera is chosen on the visibility score averaged over this window,
                                 # so the start pose doesn't switch cameras every frame
     smooth_post: bool = True    # Hampel + Gaussian of the fitted body as well (Video-OnlineHMR --smooth post)
+    # Per body-part smoothing (smooth_groups): body parts move at different speeds, so one sigma_pose either leaves the
+    # trunk shaking or flattens fast arm movements. Every body_pose parameter gets its group's sigma (groups found from
+    # the model: which keypoints the parameter moves, pose_groups()), in the smoothing and in the highpass term; the
+    # root (G, T) its own sigmas; the accel term weights each keypoint by its group's sigma (mean weight 1).
+    smooth_groups: bool = False
+    sigma_root_rot: float = 5.0     # frames at 59.94 fps
+    sigma_root_trans: float = 6.0
+    sigma_spine: float = 3.0        # spine, shoulder girdle
+    sigma_neck: float = 2.0
+    sigma_leg: float = 2.0
+    sigma_upper_arm: float = 1.5
+    sigma_forearm: float = 1.0      # elbow down to the wrist
+    sigma_hand: float = 1.0         # the hand pose parameters
 
 
 @dataclass
@@ -343,41 +356,120 @@ def start_body(head_pose, tracks: List[CamTrack], device, cfg: FitConfig) -> Bod
         stats['start_shift_mean_m'] = float(np.linalg.norm(full, axis=1).mean())
 
     if cfg.smooth_start:
-        G, trans = smooth_params(frames, sel, G, trans, cfg)
+        G, trans = smooth_params(frames, sel, G, trans, cfg, head_pose)
 
     return Body(frames=frames, g6d=rotmat_to_6d(tt(G)), trans=tt(trans), pose=tt(sel['body_pose']),
                 hand=tt(sel['hand']), face=tt(sel['face']), shape=tt(shape), scale=tt(scale),
                 log_s=torch.zeros(1, device=device), best_cam=best, n_views=n_views, stats=stats)
 
 
-def smooth_params(frames: np.ndarray, sel: Dict[str, np.ndarray], G: np.ndarray, trans: np.ndarray, cfg: FitConfig
-                  ) -> Tuple[np.ndarray, np.ndarray]:
+# ---------------------------------------------------------------------------
+# per body-part smoothing
+# ---------------------------------------------------------------------------
+
+GROUPS = ('spine', 'neck', 'leg', 'upper_arm', 'forearm')
+_GROUP_CACHE: Dict[str, object] = {}
+
+
+def pose_groups(head_pose) -> Dict[str, object]:
+    """Body part of every body_pose parameter and of every BODY_KPS keypoint, from the model itself: each parameter is
+    turned by 0.3 (from the zero pose) and the keypoints that move more than 5 mm decide its group (moves a hip or a
+    shoulder: spine; the head: neck; a knee, ankle or foot: leg; an elbow: upper_arm; only the hand: forearm; nothing:
+    None, it keeps sigma_pose). A keypoint belongs to the most distal group that moves it (none: 'root')."""
+    if 'groups' in _GROUP_CACHE:
+        return _GROUP_CACHE['groups']
+    dev = next(head_pose.parameters()).device if any(True for _ in head_pose.parameters()) else torch.device('cpu')
+    n = 133
+    zeros = lambda d: torch.zeros(n + 1, d, device=dev)  # noqa: E731
+    bp = zeros(n)
+    bp[torch.arange(1, n + 1), torch.arange(n)] = 0.3
+    with torch.no_grad():
+        kp, _ = mhr_body(head_pose, {'body_pose': bp, 'hand': zeros(108), 'scale': zeros(28), 'shape': zeros(45),
+                                     'face': zeros(72)})
+    moved = ((kp[1:] - kp[:1]).norm(dim=-1) > 0.005).cpu().numpy()   # (133, 70), MHR in metres
+    head, sho, hips = [0, 1, 2, 3, 4], [5, 6], [9, 10]
+    elbows, legs, hand = [7, 8], list(range(11, 21)), list(range(21, 63))
+    labels = []
+    for i in range(n):
+        m = moved[i]
+        if not m.any():
+            labels.append(None)
+        elif m[hips].any() or m[sho].any():
+            labels.append('spine')
+        elif m[head].any():
+            labels.append('neck')
+        elif m[legs].any():
+            labels.append('leg')
+        elif m[elbows].any():
+            labels.append('upper_arm')
+        elif m[hand].any():
+            labels.append('forearm')
+        else:
+            labels.append('upper_arm')
+    order = ['forearm', 'upper_arm', 'neck', 'leg', 'spine']   # distal first
+    kp_labels = []
+    for k in BODY_KPS:
+        gs = {labels[i] for i in range(n) if moved[i, k] and labels[i] is not None and not moved[i, hips].any()}
+        kp_labels.append(next((g for g in order if g in gs), 'root'))
+    _GROUP_CACHE['groups'] = {'pose': labels, 'kps': kp_labels}
+    return _GROUP_CACHE['groups']
+
+
+def group_sigmas(cfg: FitConfig, head_pose=None) -> Dict[str, object]:
+    """Effective sigmas: rot, trans (root), pose (133,) per parameter, hand, face; kp_w (len(BODY_KPS),) accel weights
+    (None: uniform). Without cfg.smooth_groups (or head_pose) the single sigma_rot / sigma_trans / sigma_pose."""
+    if not cfg.smooth_groups or head_pose is None:
+        return {'rot': cfg.sigma_rot, 'trans': cfg.sigma_trans, 'pose': np.full(133, cfg.sigma_pose),
+                'hand': cfg.sigma_pose, 'face': cfg.sigma_pose, 'kp_w': None}
+    g = pose_groups(head_pose)
+    s = {k: getattr(cfg, f'sigma_{k}') for k in GROUPS}
+    s['root'] = cfg.sigma_root_trans
+    pose = np.array([s[l] if l is not None else cfg.sigma_pose for l in g['pose']])
+    w = np.array([s[l] for l in g['kps']], np.float64)
+    return {'rot': cfg.sigma_root_rot, 'trans': cfg.sigma_root_trans, 'pose': pose, 'hand': cfg.sigma_hand,
+            'face': cfg.sigma_pose, 'kp_w': w / w.mean()}
+
+
+def _lowpass_cols(x: np.ndarray, sig: np.ndarray, scfg) -> np.ndarray:
+    """_lowpass with a sigma per column (columns with the same sigma together)."""
+    out = np.array(x, dtype=np.float64)
+    for s in np.unique(sig):
+        cols = np.nonzero(sig == s)[0]
+        out[:, cols] = _lowpass(out[:, cols], float(s), scfg)
+    return out
+
+
+def smooth_params(frames: np.ndarray, sel: Dict[str, np.ndarray], G: np.ndarray, trans: np.ndarray, cfg: FitConfig,
+                  head_pose=None) -> Tuple[np.ndarray, np.ndarray]:
     """Hampel + zero-phase Gaussian per run of consecutive frames: sel's body_pose / hand / face in place (sigma_pose),
-    G (T, 3, 3) as sign-aligned quaternions (sigma_rot), trans (T, 3) as xyz (sigma_trans). Returns G, trans."""
+    G (T, 3, 3) as sign-aligned quaternions (sigma_rot), trans (T, 3) as xyz (sigma_trans). Returns G, trans.
+    With cfg.smooth_groups (and head_pose) the per body-part sigmas of group_sigmas()."""
+    sg = group_sigmas(cfg, head_pose)
     scfg = SmoothConfig(cfg.sigma_pose, cfg.sigma_rot, cfg.sigma_trans, cfg.hampel_half_window, cfg.hampel_n_sigma)
     q = roma.rotmat_to_unitquat(torch.as_tensor(G, dtype=torch.float64)).numpy()
     trans = np.array(trans, dtype=np.float64)
     for s0, e0 in runs(frames):
         if e0 - s0 < 2:
             continue
-        for k in ('body_pose', 'hand', 'face'):
-            sel[k][s0:e0] = _lowpass(np.asarray(sel[k][s0:e0], dtype=np.float64), cfg.sigma_pose, scfg)
+        sel['body_pose'][s0:e0] = _lowpass_cols(sel['body_pose'][s0:e0], sg['pose'], scfg)
+        for k in ('hand', 'face'):
+            sel[k][s0:e0] = _lowpass(np.asarray(sel[k][s0:e0], dtype=np.float64), sg[k], scfg)
         qq = q[s0:e0].copy()
         flip = np.cumprod(np.where(np.sum(qq[1:] * qq[:-1], axis=1) < 0, -1.0, 1.0))
         qq[1:] *= flip[:, None]
-        qq = _lowpass(qq, cfg.sigma_rot, scfg)
+        qq = _lowpass(qq, sg['rot'], scfg)
         q[s0:e0] = qq / np.linalg.norm(qq, axis=1, keepdims=True)
-        trans[s0:e0] = _lowpass(trans[s0:e0], cfg.sigma_trans, scfg)
+        trans[s0:e0] = _lowpass(trans[s0:e0], sg['trans'], scfg)
     return roma.unitquat_to_rotmat(torch.as_tensor(q)).numpy(), trans
 
 
-def smooth_body(body: 'Body', cfg: FitConfig) -> 'Body':
+def smooth_body(body: 'Body', cfg: FitConfig, head_pose=None) -> 'Body':
     """The same smoothing applied to a fitted body (pose, G, T; shape and size stay)."""
     dev = body.trans.device
     sel = {k: getattr(body, a).cpu().numpy().astype(np.float64).copy()
            for k, a in (('body_pose', 'pose'), ('hand', 'hand'), ('face', 'face'))}
     G, T = smooth_params(body.frames, sel, rot6d_to_rotmat(body.g6d).cpu().double().numpy(),
-                         body.trans.cpu().numpy(), cfg)
+                         body.trans.cpu().numpy(), cfg, head_pose)
     tt = lambda a: torch.as_tensor(a, dtype=torch.float32, device=dev)  # noqa: E731
     return Body(body.frames, rotmat_to_6d(tt(G)), tt(T), tt(sel['body_pose']), tt(sel['hand']), tt(sel['face']),
                 body.shape, body.scale, body.log_s, body.best_cam, body.n_views, dict(body.stats))
@@ -522,7 +614,11 @@ def fit_person(head_pose, tracks: List[CamTrack], body: Body, cfg: FitConfig, de
     single_total = max(int(single.sum()), 1)
     run_list = runs(frames)
     n_accel = max(sum(max(e - s - 2, 0) for s, e in run_list), 1)
-    margin = max(2, int(4 * max(cfg.sigma_pose, cfg.sigma_rot, cfg.sigma_trans) + 0.5))
+    sg = group_sigmas(cfg, head_pose)
+    margin = max(2, int(4 * max(float(sg['pose'].max()), sg['rot'], sg['trans']) + 0.5))
+    accel_w = torch.as_tensor(sg['kp_w'], dtype=torch.float32, device=device) if sg['kp_w'] is not None else None
+    pose_groups_hp = [(torch.as_tensor(np.nonzero(sg['pose'] == s)[0], device=device), float(s))
+                      for s in np.unique(sg['pose'])]
     chunks = []
     for s, e in run_list:
         n = int(math.ceil((e - s) / cfg.window))
@@ -575,11 +671,13 @@ def fit_person(head_pose, tracks: List[CamTrack], body: Body, cfg: FitConfig, de
                 loss['pose'] = (pose[cs:ce] - pose0[cs:ce]).pow(2).sum() / T
                 kb = kp_w[:, body_kps]
                 m0, m1 = max(cs - a, 1), min(ce - a, b - a - 1)
-                loss['accel'] = ((kb[m0 + 1:m1 + 1] - 2 * kb[m0:m1] + kb[m0 - 1:m1 - 1]).pow(2).sum(-1).mean(-1).sum()
-                                 / n_accel) if m1 > m0 else torch.zeros((), device=device)
+                acc = (kb[m0 + 1:m1 + 1] - 2 * kb[m0:m1] + kb[m0 - 1:m1 - 1]).pow(2).sum(-1)   # (t, K)
+                if accel_w is not None:
+                    acc = acc * accel_w
+                loss['accel'] = (acc.mean(-1).sum() / n_accel) if m1 > m0 else torch.zeros((), device=device)
                 hp = lambda x, s: (x - gaussian_lowpass_torch(x, s))[core].pow(2).flatten(1).sum(-1).sum()  # noqa
-                loss['highpass'] = (hp(g6d[a:b], cfg.sigma_rot) + hp(pose[a:b], cfg.sigma_pose)
-                                    + hp(trans[a:b], cfg.sigma_trans)) / T
+                loss['highpass'] = (hp(g6d[a:b], sg['rot']) + sum(hp(pose[a:b][:, idx], s) for idx, s in pose_groups_hp)
+                                    + hp(trans[a:b], sg['trans'])) / T
                 pel = kp_w[core][:, list(HIPS)].mean(1)
                 d = (pel - C_best[cs:ce]).norm(dim=-1)
                 loss['depth'] = (single[cs:ce].float() * (d - depth0[cs:ce]).pow(2)).sum() / single_total
@@ -607,7 +705,7 @@ def fit_person(head_pose, tracks: List[CamTrack], body: Body, cfg: FitConfig, de
                scale.detach(), log_s.detach(), body.best_cam, body.n_views, dict(body.stats))
     out.stats['size_factor'] = float(torch.exp(log_s.detach()))
     if cfg.smooth_post:
-        out = smooth_body(out, cfg)
+        out = smooth_body(out, cfg, head_pose)
     out.stats['loss_first'] = hist[0][1] if hist else {}
     out.stats['loss_last'] = hist[-1][1] if hist else {}
     return out

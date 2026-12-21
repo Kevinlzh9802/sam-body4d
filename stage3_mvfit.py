@@ -366,6 +366,8 @@ def main() -> None:
     ap.add_argument('--no-floor-term', action='store_true', help='w_floor = 0')
     ap.add_argument('--no-smooth-post', action='store_true', help='no Hampel + Gaussian of the fitted bodies')
     ap.add_argument('--no-smooth-start', action='store_true', help='no smoothing of the start bodies')
+    ap.add_argument('--smooth-groups', action='store_true',
+                    help='per body-part smoothing (FitConfig.smooth_groups; --sigma-spine, --sigma-forearm, ...)')
     for k, v in vars(FitConfig()).items():
         if isinstance(v, bool):
             continue
@@ -376,6 +378,7 @@ def main() -> None:
         cfg.w_floor = 0.0
     cfg.smooth_post = not args.no_smooth_post
     cfg.smooth_start = not args.no_smooth_start
+    cfg.smooth_groups = bool(getattr(args, 'smooth_groups', False))
     t_start = time.time()
 
     hi = args.start + args.num_frames if args.num_frames else 10 ** 9
@@ -545,6 +548,7 @@ def merge_and_export(args, out_dir, parts_dir, pids, tracks, runs_, head_pose, f
         cfg.w_floor = 0.0
     cfg.smooth_post = not args.no_smooth_post
     cfg.smooth_start = not args.no_smooth_start
+    cfg.smooth_groups = bool(getattr(args, 'smooth_groups', False))
     key = checkpoint_key(args, cfg)
     loaded = {p: load_checkpoint(parts_dir, p, key, device) for p in pids}
     missing = [p for p, v in loaded.items() if v is None]
