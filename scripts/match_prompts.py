@@ -187,7 +187,8 @@ def main() -> None:
                          'body) instead of their boxes; Stage 1 reads them from the JSON')
     ap.add_argument('--config', default=os.path.join(REPO_DIR, 'configs', 'body4d.yaml'))
     ap.add_argument('--mvfit-pattern', default=None,
-                    help='one job for many prompt times: fit folder per batch frame, e.g. <mvfit>/s2b01_c135_f{f}; '
+                    help='one job for many prompt times: fit folder per batch frame, e.g. <mvfit>/s2b01_c135_f{f}, '
+                         'or one continuous fit of the batch (no {f}); '
                          'with --sub-frames, every segment of --segments is matched at frame 0 and then at each T '
                          '(--mvfit is ignored)')
     ap.add_argument('--sub-frames', default='', help='with --mvfit-pattern: e.g. 120,240,360,480')
@@ -214,16 +215,23 @@ def main() -> None:
 
 
 _DET = {}
+_FIT = {}
+_HEAD = {}
 
 
 def run(args) -> None:
 
     cfg = OmegaConf.load(args.config)
-    summary, paths = load_mvfit(args.mvfit)
+    if _FIT.get('path') != args.mvfit:   # a continuous fit (pattern without {f}) is loaded once for all prompt times
+        _FIT.clear()
+        _FIT.update(path=args.mvfit, fit=load_mvfit(args.mvfit))
+    summary, paths = _FIT['fit']
     cam = cc.load_camera(args.cam, cc.parse_overrides(args.extrinsics).get(args.cam)).scaled(args.image_scale)
     Rt = camera_from_floor(cam, summary)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    head_pose, _ = load_mhr_head(cfg, device)
+    if 'head' not in _HEAD:
+        _HEAD['head'] = load_mhr_head(cfg, device)
+    head_pose, _ = _HEAD['head']
     bodies = [WorldBody(pid, p) for pid, p in paths.items()]
     multi = {int(k) for k, v in summary['people'].items()
              if isinstance(v, dict) and v.get('final', {}).get('_body', {}).get('multi_view_frames', 0) > 0}
@@ -275,7 +283,8 @@ def run(args) -> None:
         src = os.path.join(adir, f'{key}.json')
         prev_shapes = []
         zero = getattr(args, 'is_frame0', T == 0)
-        report_only = zero and getattr(args, 'skip_frame0', False)
+        # annotated cameras keep their manual frame-0 boxes; a clip the annotators left out gets a normal frame-0 match
+        report_only = zero and getattr(args, 'skip_frame0', False) and os.path.exists(src)
         prompt_times = getattr(args, 'prompt_times', [0, T])
         if T or report_only:
             if not os.path.exists(src):

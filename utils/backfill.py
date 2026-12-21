@@ -136,6 +136,10 @@ class BackfillConfig:
                                   # holds this person too (merged), so the track passes it and may take its pixels
     swollen: float = 1.6          # a forward mask over this x its clip median (two people under one mask) does not stop
                                   # a filled track, and the filled person may take its pixels
+    over_minus2: bool = True      # -2 (in view, kept for occlusion only) never stops a filled real person, who takes its
+                                  # pixels (a -2 track that drifted onto them)
+    minus2_keep: float = 0.3      # -2 cleanup on every frame: pieces of a -2 mask below this x its largest piece are
+                                  # dropped, or given to the one real person they touch (0 = off)
     max_chain: int = 6            # a filled track still on the person at its clip's first frame, and that person not
                                   # prompted in the clip before either, continues backward into it (up to this many
                                   # clips beyond the one it was prompted for; 0 = off)
@@ -242,6 +246,28 @@ def track_backward(
         torch.cuda.empty_cache()
     # frames after the last non-empty one (towards frame 0) that were empty are simply absent
     return tracks
+
+
+def minus2_cleanup(m: np.ndarray, m2c: List[int], real: set, keep: float) -> int:
+    """In place: pieces of each -2 mask (consecutive ids m2c) smaller than `keep` x its largest piece are given to the
+    one real person (consecutive ids `real`) they touch, or cleared. Returns the number of pixels changed."""
+    moved = 0
+    for c in m2c:
+        b = (m == c).astype(np.uint8)
+        if not b.any():
+            continue
+        n, lab, st, _ = cv2.connectedComponentsWithStats(b, connectivity=8)
+        if n <= 2:
+            continue
+        areas = st[1:, cv2.CC_STAT_AREA]
+        big = areas.max()
+        for i in np.nonzero(areas < keep * big)[0] + 1:
+            piece = lab == i
+            ring = cv2.dilate(piece.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~piece
+            near = {int(x) for x in np.unique(m[ring])} & real
+            m[piece] = near.pop() if len(near) == 1 else 0
+            moved += int(piece.sum())
+    return moved
 
 
 def unpack(packed: np.ndarray, shape: Tuple[int, int]) -> np.ndarray:
@@ -404,9 +430,11 @@ def backfill_sequence(
                 sw_cache[f] = {c for c, m in med_area.items() if m >= cfg.min_area and ar[c] > cfg.swollen * m}
             return sw_cache[f]
 
+        m2 = {c for c, a in seg_c2a(segs[k]).items() if a == -2} if cfg.over_minus2 else set()
+
         def passable(f: int, a: int) -> set:
             j = jobs.get(a)
-            return swollen(f) | (set(int(c) for c in j['override']) | {int(j['cid'])} if j else set())
+            return swollen(f) | m2 | (set(int(c) for c in j['override']) | {int(j['cid'])} if j else set())
 
         tracks = track_backward(predictor, folder, L, prompts, forward, cfg, passable=passable) if prompts else {}
         # consistency jobs (re-track after a takeover, fill a cut track), grouped by prompt frame
@@ -475,7 +503,7 @@ def backfill_sequence(
                 cur = changed.get(g)
                 base = np.array(Image.open(io.BytesIO(cur))) if cur is not None else forward(f).copy()
                 bm = unpack(packed, (H, W))
-                ok = swollen(f) | t.merged | (set(int(x) for x in job['override']) if job else set())
+                ok = swollen(f) | m2 | t.merged | (set(int(x) for x in job['override']) if job else set())
                 free = bm & ((base == 0) | (np.isin(base, list(ok)) if ok else False))
                 cut += int(bm.sum() - free.sum())
                 if not free.any():
@@ -561,9 +589,11 @@ def backfill_sequence(
                     fcache[i] = cur(g) if arc.has(g) else np.zeros((H, W), np.uint8)
                 return fcache[i]
 
+            nm2 = {c for c, a in seg_c2a(nseg).items() if a == -2} if cfg.over_minus2 else set()
+
             def sw(i: int) -> set:
                 ar = np.bincount(fwd_mask(i).ravel(), minlength=256)
-                return {c for c, m in med_area.items() if m >= cfg.min_area and ar[c] > cfg.swollen * m}
+                return nm2 | {c for c, m in med_area.items() if m >= cfg.min_area and ar[c] > cfg.swollen * m}
 
             tracks = track_backward(predictor, folder, 0, prompts, fwd_mask, cfg,
                                     passable=lambda i, a: sw(i), reverse=False)
@@ -611,6 +641,26 @@ def backfill_sequence(
                 f'{[(i["actual_id"], i["last_frame"] - g0, i["end_reason"]) for i in nseg.get("backfill", []) if i.get("why") == "forward_carry"]}')
 
     report['segments'].sort(key=lambda r: r['frame_start'])
+
+    if cfg.minus2_keep > 0:
+        n_px = n_fr = 0
+        for k in sorted(todo):
+            seg = new_segments[k]
+            m2c = [c for c, a in seg_c2a(seg).items() if a == -2]
+            if not m2c:
+                continue
+            real = {c for c, a in seg_c2a(seg).items() if a >= 0}
+            for g in range(int(seg['frame_start']), int(seg['frame_end']) + 1):
+                if not arc.has(g):
+                    continue
+                m = np.array(Image.open(io.BytesIO(changed[g]))) if g in changed else arc.read(g)
+                moved = minus2_cleanup(m, m2c, real, cfg.minus2_keep)
+                if moved:
+                    changed[g] = encode_png(m, arc.palette)
+                    n_px += moved
+                    n_fr += 1
+        report['minus2_cleanup'] = {'frames': n_fr, 'pixels': n_px}
+        log(f'[INFO] -2 cleanup: {n_px} pixels in {n_fr} frames')
 
     # outputs
     tmp_zip = os.path.join(seq_out, 'masks.zip.part')

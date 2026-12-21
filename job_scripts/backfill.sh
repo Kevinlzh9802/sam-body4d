@@ -20,6 +20,7 @@
 #   bash job_scripts/backfill.sh -step cam05_segments -b 1-7
 #   bash job_scripts/backfill.sh -step cam05_stage1 -b 1-7
 #   bash job_scripts/backfill.sh -step backfill -cam 5 -b 1-7     (on the cam05 Stage 1 output)
+#   bash job_scripts/backfill.sh -step prepare -cam 1 -b 2 -out <dir>   (inputs of the full run, run_full_session.sh)
 #   -out <dir>     backfill: output folder instead of the default (must be under BF_ROOT), e.g. for a test
 #   -py "<args>"   extra arguments for the Python script, e.g. -py "--clips 11-17 --out-name sam3_output_bbox"
 set -euo pipefail
@@ -59,9 +60,12 @@ case "$STEP" in
     CAM=$(printf '%02d' "$((10#$CAM_NUM))")
     STAGE=bf_backfill ;;
   cam05_segments|cam05_match) CAM=05; CAM_NUM=5; STAGE=bf_cpu; CONTAINER_GPU=0 ;;
+  prepare)
+    [ -n "$CAM_NUM" ] || die "-cam is required"
+    CAM=$(printf '%02d' "$((10#$CAM_NUM))"); STAGE=bf_cpu; CONTAINER_GPU=0 ;;
   cam05_stage1) CAM=05; CAM_NUM=5; STAGE=bf_stage1 ;;
   render) CAM_NUM=${CAM_NUM:-1}; STAGE=mv_render; CONTAINER_GPU=0 ;;
-  *) die "-step must be backfill, cam05_segments, cam05_match, cam05_stage1 or render" ;;
+  *) die "-step must be backfill, prepare, cam05_segments, cam05_match, cam05_stage1 or render" ;;
 esac
 resolve_seqs "$BF_ROOT"
 case "$STAGE" in
@@ -95,6 +99,17 @@ case "$STEP" in
     cmd=(scripts/backfill_masklets.py --in-root "$(host_to_container "$in")" --video-root "$(host_to_container "$vroot")"
          --out-root "$(host_to_container "$out")" --cam "$CAM_NUM" --batch "$BATCH_SPEC" --agree-sample "$AGREE"
          --config "$CONFIG" --work-dir /tmp ${SEG_ARGS[@]+"${SEG_ARGS[@]}"}) ;;
+  prepare)
+    # full-session inputs of an annotated top camera: -out <dir> holds video_frame_annotations_full/, video_segs_10s/
+    # and (cam05) images_full/
+    out="${OUT_DIR:?-out is required for prepare}"; guard_bf "$out"
+    [ "${SB4D_DRY_RUN:-0}" = 1 ] || mkdir -p "$out"
+    cmd=(scripts/prepare_full_inputs.py --cam "$CAM_NUM" --batch "$((10#$BATCH_SPEC))"
+         --tu-root "$(host_to_container "$COSILAB_4TU_HOST/processed")"
+         --cam05-clips "$(host_to_container "$BF_ROOT/cam05/video_segs_10s/cam05")"
+         --annot-out "$(host_to_container "$out/video_frame_annotations_full")"
+         --video-out "$(host_to_container "$out/video_segs_10s")"
+         --images-out "$(host_to_container "$out/images_full")") ;;
   cam05_segments|cam05_match|cam05_stage1)
     guard_bf "$BF_ROOT/cam05"
     [ "${SB4D_DRY_RUN:-0}" = 1 ] || mkdir -p "$BF_ROOT/cam05"

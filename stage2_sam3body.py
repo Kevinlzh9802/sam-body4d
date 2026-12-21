@@ -288,6 +288,8 @@ def main() -> None:
                     "and merging (--merge).",
     )
     parser.add_argument("--input", required=True, help="Stage1 output dir (contains images/, masks/)")
+    parser.add_argument("--images-input", default=None,
+                        help="folder with the frames (images/ or images.zip) when not in --input (read only)")
     parser.add_argument("--output-dir", default=None,
                         help="Where all outputs go (default: --input). If different, --input is never written to.")
     parser.add_argument("--intrinsic-path", default=None,
@@ -346,7 +348,8 @@ def main() -> None:
 
     # Auto-extract from zip archives (next to them, or to a temp dir for read-only inputs)
     extract_root = make_extract_root("stage2_") if read_only_input else None
-    image_dir = resolve_archive_dir(os.path.join(input_dir, "images"), extract_root)
+    image_dir = resolve_archive_dir(os.path.join(args.images_input or input_dir, "images"),
+                                    extract_root or (make_extract_root("stage2_img_") if args.images_input else None))
     masks_dir = resolve_archive_dir(os.path.join(input_dir, "masks"), extract_root)
     if not os.path.isdir(image_dir) or not os.path.isdir(masks_dir):
         raise FileNotFoundError(f"Missing images/ or masks/ in: {input_dir}")

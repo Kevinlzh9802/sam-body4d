@@ -185,7 +185,16 @@ for seq in "${SEQS[@]}"; do
     OUTPUT_ARGS=(--output-dir "$(host_to_container "$out_folder")")
   fi
 
-  echo "[INFO] input=$folder"
+  # frames from another folder (SB4D_STAGE2_IMAGES_ROOTS, ':'-separated roots, first <root>/<seq>/images.zip wins)
+  IMG_ARGS=()
+  if [ ! -f "$folder/images.zip" ] && [ ! -d "$folder/images" ] && [ -n "${SB4D_STAGE2_IMAGES_ROOTS:-}" ]; then
+    IFS=: read -r -a _roots <<< "$SB4D_STAGE2_IMAGES_ROOTS"
+    for r in "${_roots[@]}"; do
+      if [ -f "$r/$seq/images.zip" ]; then IMG_ARGS=(--images-input "$(host_to_container "$r/$seq")"); break; fi
+    done
+    [ ${#IMG_ARGS[@]} -gt 0 ] || echo "[WARN] no images.zip for $seq under $SB4D_STAGE2_IMAGES_ROOTS" >&2
+  fi
+  echo "[INFO] input=$folder ${IMG_ARGS[*]-}"
   echo "[INFO] output=$out_folder"
   echo "[INFO] intrinsics=$intrinsics"
 
@@ -193,6 +202,7 @@ for seq in "${SEQS[@]}"; do
   if run_in_container stage2_sam3body.py \
     --input "$(host_to_container "$folder")" \
     ${OUTPUT_ARGS[@]+"${OUTPUT_ARGS[@]}"} \
+    ${IMG_ARGS[@]+"${IMG_ARGS[@]}"} \
     "${CAMERA_ARGS[@]}" \
     --config "$CONFIG" \
     ${BATCH_ARGS[@]+"${BATCH_ARGS[@]}"} \
