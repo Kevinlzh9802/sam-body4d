@@ -183,15 +183,16 @@ class FitConfig:
     # trunk shaking or flattens fast arm movements. Every body_pose parameter gets its group's sigma (groups found from
     # the model: which keypoints the parameter moves, pose_groups()), in the smoothing and in the highpass term; the
     # root (G, T) its own sigmas; the accel term weights each keypoint by its group's sigma (mean weight 1).
-    smooth_groups: bool = False
+    smooth_groups: bool = True     # A/B on session 2 batch 1 f6000-6599 (scripts/smoothing_compare.py): pelvis jitter
+                                   # halved, shoulders/head -25..40%, hands -8%, keypoint error 3.15 -> 3.18 px
     sigma_root_rot: float = 5.0     # frames at 59.94 fps
     sigma_root_trans: float = 6.0
     sigma_spine: float = 3.0        # spine, shoulder girdle
     sigma_neck: float = 2.0
     sigma_leg: float = 2.0
-    sigma_upper_arm: float = 1.5
-    sigma_forearm: float = 1.0      # elbow down to the wrist
-    sigma_hand: float = 1.0         # the hand pose parameters
+    sigma_upper_arm: float = 2.0    # arms below 2 only let the 2D keypoint noise through (hand jitter x2 at 1,
+    sigma_forearm: float = 2.0      # no gain on fast motion), so they keep sigma_pose
+    sigma_hand: float = 2.0
 
 
 @dataclass
