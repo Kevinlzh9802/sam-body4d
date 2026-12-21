@@ -25,6 +25,7 @@
 #                set between steps submitted in the same call)
 #   CONTEXT      frames of overlap with each neighbouring batch in the fits and the join (default 120 = 2 s)
 #   PARTS        fit array size (people split over tasks), default 8
+#   AFTER        job ids (a:b:c) every submitted job also waits for, e.g. steps still running when resuming
 #   EXCLUDE_NODES  default gpu03,gpu27 (nodes that failed every job)
 #   SB4D_DRY_RUN=1 prints the sbatch commands only
 # Session 1 has no measured camera time offsets (only cam05 of session 2: +7 frames); its top cameras are taken as
@@ -38,6 +39,7 @@ BATCHES=${BATCHES:-1 2 3 4 5 6 7}
 STEPS=" ${STEPS:-prepare gapfill stage2 fit match stage1 boundary join} "
 CONTEXT=${CONTEXT:-120}
 PARTS=${PARTS:-8}
+AFTER=${AFTER:-}
 X="--exclude=${EXCLUDE_NODES:-gpu03,gpu27}"
 # Side cameras 12-15 have the same numbers in both sessions: session 1 gets its own root (mv_s1), so no folder clashes
 case $SESSION in
@@ -47,7 +49,8 @@ case $SESSION in
 esac
 export SB4D_CODE_HOST=$BF/code SB4D_MV_ROOT=$MV SB4D_GPU=nvidia_a40 SB4D_SIDE_SESSION=$SESSION
 export SB4D_STAGE1_DIR=$MV/stage1_fit_full SB4D_FISHEYE_RAW_NAME=mhr_raw_fisheye_full
-export SB4D_STAGE2_IMAGES_ROOTS=$TU/sam3_output:$MV/images_full
+# our frame archives first: the 4TU cam05 images.zip holds the old 25 fps frames at 1920x1080
+export SB4D_STAGE2_IMAGES_ROOTS=$MV/images_full:$TU/sam3_output
 export SB4D_MV_ANNOT_NAME=video_frame_annotations_full SB4D_MV_STAGE1_NAME=sam3_output_full
 export SB4D_STAGE1_ARGS=--consistency SB4D_ANNOTATED_MATCH=1
 MATCH_BASE="--aniso --mask-prompts --mask-geometry --w-overlap 1.0 --sub-frames 120,240,360,480"
@@ -61,7 +64,7 @@ jid() {
   echo "$id"
 }
 has() { [[ "$STEPS" == *" $1 "* ]]; }
-dep() { local d=() j; for j in "$@"; do [ -n "$j" ] && d+=("$j"); done; [ ${#d[@]} -eq 0 ] || { local IFS=:; echo "--dependency=afterok:${d[*]}"; }; }
+dep() { local d=() j; for j in "$@" ${AFTER//:/ }; do [ -n "$j" ] && d+=("$j"); done; [ ${#d[@]} -eq 0 ] || { local IFS=:; echo "--dependency=afterok:${d[*]}"; }; }
 
 # Two passes over the batches, so that a batch's fit can wait for its neighbours' Stage 2 (-context) and a batch's
 # boundary gap-fill for the next batch's Stage 1.
