@@ -22,6 +22,11 @@ import zipfile
 
 import cv2
 
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_DIR not in sys.path:
+    sys.path.insert(0, REPO_DIR)
+from utils import cosilab_camera as cc  # noqa: E402  (ffmpeg_exe: the container has no ffmpeg on PATH)
+
 SEGS_PER_BATCH = 30
 SEG_FRAMES = 600
 
@@ -68,7 +73,7 @@ def main() -> None:
             src = os.path.join(args.tu_root, 'keypoints', 'video_segs_raw', cam, f'{cam}_seg{g:03d}.mp4')
             if not os.path.exists(src):
                 sys.exit(f'[ERROR] missing {src}')
-            r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', src, '-vf', 'scale=960:540', '-c:v', 'libx264',
+            r = subprocess.run([cc.ffmpeg_exe(), '-nostdin', '-v', 'error', '-y', '-i', src, '-vf', 'scale=960:540', '-c:v', 'libx264',
                                 '-crf', '18', '-pix_fmt', 'yuv420p', '-an', '-f', 'mp4', out + '.part'])
             if r.returncode != 0:
                 sys.exit(f'[ERROR] ffmpeg failed on {src}')

@@ -142,6 +142,8 @@ class CamTrack:
     mask_pts: Optional[np.ndarray] = None  # (n, P, 2) px sampled from the mask
     has_mask: Optional[np.ndarray] = None
     box_size: Optional[np.ndarray] = None  # (n,) px, for the keypoint residual units
+    src: Optional[np.ndarray] = None       # (n,) mask source (stage3_mvfit run['sources']): 0 = own batch, else a
+                                           # neighbouring batch fitted as context
 
     def usable(self, min_kp: int = 3) -> np.ndarray:
         return (self.kp_conf[:, BODY_KPS] >= TRI_CONF).sum(1) >= min_kp

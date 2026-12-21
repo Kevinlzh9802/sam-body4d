@@ -57,6 +57,10 @@ def main() -> None:
     ap.add_argument('--consistency', action='store_true',
                     help='identity consistency repair first (utils/consistency.py), into the work dir; its report is '
                          'copied next to the output')
+    ap.add_argument('--replace', action='store_true',
+                    help='batch boundary (run_full_session.sh): write the result back into the input folder (its masks '
+                         'and JSONs replaced; report as backfill_report_boundary.json), e.g. with --segments 29 once '
+                         'the next batch\'s Stage 1 exists')
     ap.add_argument('--dry-run', action='store_true', help='no SAM-3: list the people to fill per segment')
     args = ap.parse_args()
 
@@ -64,13 +68,15 @@ def main() -> None:
     cfg = BackfillConfig(empty_run=args.empty_run, max_covered=args.max_covered, offload_to_cpu=args.offload_to_cpu)
 
     def segment_video_for(seq):
-        def f(key: str) -> SegmentSource:
-            sub = cam if args.video_layout == 'cam' else seq
-            p = os.path.join(args.video_root, sub, f'{key}.mp4')
-            if not os.path.exists(p) and args.video_layout == 'seq':
-                # the next batch's first segment lives in the next batch's folder
-                b = int(seq[-2:]) + 1
-                p = os.path.join(args.video_root, f'{cam}_batch{b:02d}', f'{key}.mp4')
+        def f(key: str, next_batch: bool = False) -> SegmentSource:
+            if args.video_layout == 'cam':   # session-wide segment numbers: the key alone is enough
+                return SegmentSource(os.path.join(args.video_root, cam, f'{key}.mp4'))
+            # seq layout: the next batch's first segment lives in the next batch's folder (batch-local numbers
+            # repeat: camXX_seg001 is in every batch); older folders held it next to the batch's own segments
+            b = int(seq[-2:]) + (1 if next_batch else 0)
+            p = os.path.join(args.video_root, f'{cam}_batch{b:02d}', f'{key}.mp4')
+            if next_batch and not os.path.exists(p):
+                p = os.path.join(args.video_root, seq, f'{key}.mp4')
             return SegmentSource(p)
         return f
 
@@ -106,15 +112,33 @@ def main() -> None:
             arc = MaskArchive(seq_in)
             nxt_arc = MaskArchive(nxt) if nxt else None
             seq_in = os.path.join(args.work_dir or os.path.join(args.out_root, '_work'), f'{seq}_consistency')
-            apply_repairs(arc, find_repairs(arc, ConsistencyConfig(), nxt_arc), seq_in)
+            only = set(parse_spec(args.segments)) if args.segments else None
+            apply_repairs(arc, find_repairs(arc, ConsistencyConfig(), nxt_arc, only=only), seq_in)
+        seq_orig = os.path.join(args.in_root, seq)
+        seq_out = os.path.join(args.out_root, seq)
+        if args.replace and os.path.abspath(seq_out) == os.path.abspath(seq_orig):
+            raise SystemExit('[ERROR] --replace needs an --out-root other than --in-root (the result is moved back)')
         rep = backfill_sequence(
-            predictor, seq_in, os.path.join(args.out_root, seq), segment_video_for(seq), next_seq_in=nxt, cfg=cfg,
+            predictor, seq_in, seq_out, segment_video_for(seq), next_seq_in=nxt, cfg=cfg,
             segments=parse_spec(args.segments) if args.segments else None, agree_sample=args.agree_sample,
             work_dir=args.work_dir)
         if args.consistency:
             import shutil
             shutil.copyfile(os.path.join(seq_in, 'consistency_report.json'),
-                            os.path.join(args.out_root, seq, 'consistency_report.json'))
+                            os.path.join(seq_out, 'consistency_report.json'))
+        if args.replace:
+            import shutil
+            names = {'masks.zip': 'masks.zip', 'id_mapping.json': 'id_mapping.json', 'mask_bbox.json': 'mask_bbox.json',
+                     'masklets_meta.json': 'masklets_meta.json', 'backfill_report.json': 'backfill_report_boundary.json',
+                     'consistency_report.json': 'consistency_report_boundary.json'}
+            for a, b in names.items():
+                if os.path.exists(os.path.join(seq_out, a)):
+                    shutil.copyfile(os.path.join(seq_out, a), os.path.join(seq_orig, b + '.part'))
+            for b in names.values():   # all copied before any replace, so a failure leaves the folder as it was
+                if os.path.exists(os.path.join(seq_orig, b + '.part')):
+                    os.replace(os.path.join(seq_orig, b + '.part'), os.path.join(seq_orig, b))
+            shutil.rmtree(seq_out, ignore_errors=True)
+            print(f'[INFO] {seq}: boundary result written back into {seq_orig}')
         print(f'[INFO] {seq}: {rep["people_filled"]} people filled, {rep["frames_changed"]} frames changed, '
               f'{time.time() - t0:.0f} s')
 

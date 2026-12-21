@@ -31,6 +31,9 @@
 #   -merge                 the merge step of -parts (no fitting)
 #   -video                 also render the overlay videos in the fit job (default: no; slow, more than an hour per
 #                          camera for 600 frames on 8 CPUs)
+#   -context <N>           also fit N frames of the neighbouring batches on each side (their Stage 2 and masks, where
+#                          they exist), as frames -N..-1 and 18000..18000+N-1, so that scripts/join_batches.py can
+#                          blend the batches' bodies there (no jump at batch boundaries)
 #   -render                CPU job: only the overlay videos of an existing fit (cameras/<seq>/reproj_overlay_cam_NN.mp4)
 #   -sbatch "<flags>"      extra sbatch flags
 #   -- <args>              passed on to stage3_mvfit.py
@@ -55,6 +58,7 @@ PARTS=""
 MERGE=0
 VIDEO=0
 RENDER=0
+CONTEXT=""
 PY_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -68,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     -merge|--merge)           MERGE=1; shift ;;
     -video|--video)           VIDEO=1; shift ;;
     -render|--render)         RENDER=1; shift ;;
+    -context|--context)       CONTEXT="${2:-}"; shift 2 ;;
     --)                       shift; PY_ARGS=("$@"); break ;;
     *)                        parse_common_args "$@"; shift "$COMMON_SHIFT" ;;
   esac
@@ -134,6 +139,8 @@ on_time_limit() {
 for bn in "${BATCH_NUMS[@]}"; do
   inputs=()
   holdout=()
+  ctx_before=()
+  ctx_after=()
   for c in $SESSION_CAMS; do
     cam=$(printf '%02d' "$((10#$c))")
     seq="cam${cam}_batch$(printf %02d "$bn")"
@@ -148,6 +155,15 @@ for bn in "${BATCH_NUMS[@]}"; do
       continue
     fi
     inputs+=("$(host_to_container "$FISHEYE_RAW_DIR/$seq")")
+    # -context N: the neighbouring batches' Stage 2 of this camera, where it exists (checked here, in the job)
+    if [ -n "${CONTEXT:-}" ]; then
+      for nb in $((bn - 1)) $((bn + 1)); do
+        nseq="cam${cam}_batch$(printf %02d "$nb")"
+        [ -f "$FISHEYE_RAW_DIR/$nseq/raw_mhr.pt" ] || { echo "[INFO] $nseq: no Stage 2, no context from it"; continue; }
+        if [ "$nb" -lt "$bn" ]; then ctx_before+=("$(host_to_container "$FISHEYE_RAW_DIR/$nseq")")
+        else ctx_after+=("$(host_to_container "$FISHEYE_RAW_DIR/$nseq")"); fi
+      done
+    fi
     for h in ${HOLDOUT//,/ }; do
       [ "$((10#$h))" = "$((10#$cam))" ] && holdout+=("cam$cam")
     done
@@ -185,6 +201,11 @@ for bn in "${BATCH_NUMS[@]}"; do
     continue
   fi
   [ "$VIDEO" = 1 ] || HOLD+=(--no-video)
+  if [ -n "${CONTEXT:-}" ]; then
+    HOLD+=(--context-frames "$CONTEXT")
+    [ ${#ctx_before[@]} -eq 0 ] || HOLD+=(--context-before "${ctx_before[@]}")
+    [ ${#ctx_after[@]} -eq 0 ] || HOLD+=(--context-after "${ctx_after[@]}")
+  fi
   # in the background, so that bash can run the USR1 trap while it waits
   run_in_container stage3_mvfit.py "${inputs[@]}" --out-dir "$(host_to_container "$out")" --config "$CONFIG" \
       ${CLIP[@]+"${CLIP[@]}"} ${HOLD[@]+"${HOLD[@]}"} ${PY_ARGS[@]+"${PY_ARGS[@]}"} &

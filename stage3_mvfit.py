@@ -88,7 +88,33 @@ def stage1_dir_for(meta: dict, seq: str, stage1_root: Optional[str]) -> str:
     raise SystemExit(f'[ERROR] {seq}: no Stage 1 masks in {cands} (use --stage1-root)')
 
 
-def load_camera_run(path: str, args, frame_range) -> Dict[str, object]:
+def _read_people(payload, off: int, shift: int, lo: int, hi: int, cam_no: int, excluded, per, source: int) -> None:
+    """Append a Stage 2 payload's people to `per`: frame f = Stage 2 frame - off + shift, kept if lo <= f < hi."""
+    for fr in payload['frames']:
+        f = int(fr['frame']) - off + shift
+        if not lo <= f < hi:
+            continue
+        seen = set()
+        for p in fr['people']:
+            pid = int(p['obj_id'])
+            if pid < 0 or pid in seen or p.get('kp2d') is None or (cam_no, pid) in excluded:
+                continue
+            seen.add(pid)
+            d = per.setdefault(pid, {k: [] for k in ('frame', 'tid', 'src', 'cam_t', 'kp2d', 'kp_conf')
+                                     + mv_fit.MHR_KEYS + ('global_rot',)})
+            d['frame'].append(f)
+            d['tid'].append(int(p['tracking_id']))
+            d['src'].append(source)
+            d['cam_t'].append(np.asarray(p['pred_cam_t'], np.float32))
+            d['kp2d'].append(np.asarray(p['kp2d'], np.float32))
+            d['kp_conf'].append(np.asarray(p['kp_conf'], np.float32))
+            for k in mv_fit.MHR_KEYS + ('global_rot',):
+                d[k].append(np.asarray(p[k], np.float32))
+
+
+def load_camera_run(path: str, args, frame_range, context=()) -> Dict[str, object]:
+    """context: (Stage 2 path of a neighbouring batch of this camera, frame shift, (lo, hi)) -- its frames are added to
+    the tracks at Stage 2 frame + shift, its masks read from its own Stage 1 folder."""
     payload = load_raw_mhr(raw_path(path))
     meta = payload.get('meta', {})
     if meta.get('camera_model') != 'fisheye_virtual':
@@ -109,25 +135,17 @@ def load_camera_run(path: str, args, frame_range) -> Dict[str, object]:
 
     per: Dict[int, Dict[str, list]] = {}
     lo, hi = frame_range
-    for fr in payload['frames']:
-        f = int(fr['frame']) - off
-        if not lo <= f < hi:
-            continue
-        seen = set()
-        for p in fr['people']:
-            pid = int(p['obj_id'])
-            if pid < 0 or pid in seen or p.get('kp2d') is None or (cam_no, pid) in excluded:
-                continue
-            seen.add(pid)
-            d = per.setdefault(pid, {k: [] for k in ('frame', 'tid', 'cam_t', 'kp2d', 'kp_conf') + mv_fit.MHR_KEYS
-                                     + ('global_rot',)})
-            d['frame'].append(f)
-            d['tid'].append(int(p['tracking_id']))
-            d['cam_t'].append(np.asarray(p['pred_cam_t'], np.float32))
-            d['kp2d'].append(np.asarray(p['kp2d'], np.float32))
-            d['kp_conf'].append(np.asarray(p['kp_conf'], np.float32))
-            for k in mv_fit.MHR_KEYS + ('global_rot',):
-                d[k].append(np.asarray(p[k], np.float32))
+    # mask sources: 0 = this batch; then one per context batch (Stage 1 folder, frame shift)
+    sources = [(stage1_dir_for(meta, seq, args.stage1_root), 0)]
+    _read_people(payload, off, 0, lo, hi, cam_no, excluded, per, 0)
+    for cpath, shift, (clo, chi) in context:
+        cpay = load_raw_mhr(raw_path(cpath))
+        cmeta = cpay.get('meta', {})
+        cseq = os.path.basename(os.path.dirname(raw_path(cpath)))
+        if cc.parse_seq(cseq)[0] != cam_no:
+            raise SystemExit(f'[ERROR] context {cseq} is not camera {cam_no}')
+        sources.append((stage1_dir_for(cmeta, cseq, args.stage1_root), shift))
+        _read_people(cpay, off, shift, clo, chi, cam_no, excluded, per, len(sources) - 1)
     tracks = {}
     for pid, d in per.items():
         if len(d['frame']) < args.min_frames:
@@ -135,19 +153,21 @@ def load_camera_run(path: str, args, frame_range) -> Dict[str, object]:
         order = np.argsort(d['frame'])
         tracks[pid] = CamTrack(
             cam=cam, frames=np.asarray(d['frame'])[order], tid=np.asarray(d['tid'])[order],
+            src=np.asarray(d['src'])[order],
             params={k: np.stack(d[k])[order] for k in mv_fit.MHR_KEYS + ('global_rot',)},
             cam_t=np.stack(d['cam_t'])[order], kp2d=np.stack(d['kp2d'])[order], kp_conf=np.stack(d['kp_conf'])[order],
             euler=meta.get('mhr_euler_convention', 'xyz'), weight=weights.get(cam_no, 1.0), holdout=holdout)
     return {'seq': seq, 'cam': cam, 'batch': batch, 'session': session, 'meta': meta, 'tracks': tracks,
-            'frame_offset': off,
-            'stage1': stage1_dir_for(meta, seq, args.stage1_root)}
+            'frame_offset': off, 'sources': sources,
+            'stage1': sources[0][0]}
 
 
 def load_mask_rois(run: Dict[str, object]) -> None:
     """One pass over the camera's Stage 1 masks: per track and frame a ROI x ROI soft mask around the person's mask,
     its box, the mask centroid / extent, and the box size (px) used as the keypoint residual unit."""
     tracks: Dict[int, CamTrack] = run['tracks']
-    masks = Stage1Frames(run['stage1'], 'masks', ('.png', '.bmp'))
+    sources = run.get('sources') or [(run['stage1'], 0)]
+    archives = {}   # mask source -> Stage1Frames (opened when first needed)
     rng = np.random.default_rng(0)
     by_frame: Dict[int, list] = {}
     for pid, tr in tracks.items():
@@ -159,10 +179,14 @@ def load_mask_rois(run: Dict[str, object]) -> None:
         tr.m_ext = np.zeros((n, 2), np.float32)
         tr.mask_pts = np.zeros((n, MASK_PTS, 2), np.float32)
         tr.has_mask = np.zeros(n, bool)
+        src = tr.src if tr.src is not None else np.zeros(n, int)
         for i, f in enumerate(tr.frames):
-            by_frame.setdefault(int(f), []).append((tr, i))
-    for f, items in sorted(by_frame.items()):
-        name = f'{f + run.get("frame_offset", 0):08d}'
+            by_frame.setdefault((int(src[i]), int(f)), []).append((tr, i))
+    for (si, f), items in sorted(by_frame.items()):
+        if si not in archives:
+            archives[si] = Stage1Frames(sources[si][0], 'masks', ('.png', '.bmp'))
+        masks = archives[si]
+        name = f'{f - sources[si][1] + run.get("frame_offset", 0):08d}'   # back to that batch's own frame numbers
         if name not in masks.names:
             continue
         img = Image.open(io.BytesIO(masks.read(name)))
@@ -326,6 +350,13 @@ def main() -> None:
                          'start bodies and the start floor still use everyone, so all parts get the same floor. '
                          'Then run once with --merge')
     ap.add_argument('--merge', action='store_true', help='no fitting: collect parts/, refit the floor, export')
+    ap.add_argument('--context-before', nargs='*', default=[],
+                    help='Stage 2 outputs of the previous batch (per camera): its last --context-frames frames are fitted '
+                         'too, as frames -N..-1')
+    ap.add_argument('--context-after', nargs='*', default=[],
+                    help='Stage 2 outputs of the next batch: its first --context-frames frames, as frames '
+                         'BATCH_FRAMES..BATCH_FRAMES+N-1')
+    ap.add_argument('--context-frames', type=int, default=120)
     ap.add_argument('--min-frames', type=int, default=10, help='shorter person/camera tracks are dropped')
     ap.add_argument('--config', default=os.path.join(REPO_DIR, 'configs', 'body4d.yaml'))
     ap.add_argument('--world-scale', type=float, default=100.0, help='world units per metre (100 = cm)')
@@ -348,7 +379,25 @@ def main() -> None:
     t_start = time.time()
 
     hi = args.start + args.num_frames if args.num_frames else 10 ** 9
-    runs_ = [load_camera_run(p, args, (args.start, hi)) for p in args.inputs]
+    N = args.context_frames
+    end = min(hi, cc.BATCH_FRAMES)
+
+    def ctx_for(p):
+        cam_no = cc.parse_seq(os.path.basename(os.path.dirname(raw_path(p))))[0]
+        out = []
+        for c in args.context_before:
+            if cc.parse_seq(os.path.basename(os.path.dirname(raw_path(c))))[0] == cam_no:
+                out.append((c, -cc.BATCH_FRAMES, (args.start - N, args.start)))
+        for c in args.context_after:
+            if cc.parse_seq(os.path.basename(os.path.dirname(raw_path(c))))[0] == cam_no:
+                out.append((c, cc.BATCH_FRAMES, (end, end + N)))
+        return out
+
+    runs_ = [load_camera_run(p, args, (args.start, end if (args.context_before or args.context_after) else hi),
+                             ctx_for(p)) for p in args.inputs]
+    if args.context_before or args.context_after:
+        log(f'[INFO] context: {N} frames before from {len(args.context_before)} cameras, after from '
+            f'{len(args.context_after)} cameras (frames {args.start - N}..{end + N - 1})')
     sessions = {(r['session'], r['batch']) for r in runs_}
     if len(sessions) != 1:
         raise SystemExit(f'[ERROR] inputs from several (session, batch): {sorted(sessions)}')
@@ -457,7 +506,7 @@ def main() -> None:
 def checkpoint_key(args, cfg) -> str:
     """Everything that determines a person's fit (not --part / --merge / output options)."""
     a = {k: getattr(args, k) for k in ('inputs', 'start', 'num_frames', 'extrinsics', 'view_weight', 'holdout', 'exclude',
-                                       'min_frames', 'config')}
+                                       'min_frames', 'config', 'context_before', 'context_after', 'context_frames')}
     a['inputs'] = [os.path.abspath(raw_path(p)) for p in args.inputs]
     return json.dumps({'args': a, 'cfg': vars(cfg)}, sort_keys=True, default=str)
 

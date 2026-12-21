@@ -309,7 +309,8 @@ def backfill_sequence(
 ) -> Dict:
     """Backward gap-fill of one Stage 1 output folder `seq_in`, written to `seq_out`.
 
-    segment_video(segment_key) -> SegmentSource of that segment's frames (scaled to `size`).
+    segment_video(segment_key[, True]) -> SegmentSource of that segment's frames (scaled to `size`); the second argument
+    is given (True) for the next batch's first segment.
     next_seq_in: the next batch's folder, for the last segment (its first segment's frame 0 is the prompt frame).
     segments: 0-based indices of the segments to process (default all); others are copied unchanged.
     agree_sample: number of filled segments in which people prompted in both k and k+1 are also tracked backward
@@ -347,6 +348,11 @@ def backfill_sequence(
         else:
             nseg = narc = None
         rec = {'segment_key': key, 'frame_start': f0, 'frame_end': f1, 'filled': []}
+        if nseg is None and k in todo and any(int(j['prompt_frame']) < L for j in seg.get('consistency_fill', [])):
+            # no next clip (the last of a batch without the next batch, e.g. Stage 1): its own jobs (mid-clip prompts)
+            # are still tracked; nobody is filled from a next clip
+            nseg = {'segment_key': None, 'frame_start': f1 + 1, 'consecutive_to_actual': {}}
+            rec['no_next_segment'] = True
         if nseg is None or k not in todo:
             rec['skipped'] = 'no next segment' if nseg is None else 'not selected'
             report['segments'].append(rec)
@@ -373,11 +379,14 @@ def backfill_sequence(
             report['segments'].append(rec)
             continue
         pf = int(nseg['frame_start'])
-        if not narc.has(pf):
+        if narc is None:
+            pmask = np.zeros((H, W), np.uint8)
+        elif not narc.has(pf):
             rec['skipped'] = f'no mask PNG for frame {pf} of {nseg["segment_key"]}'
             report['segments'].append(rec)
             continue
-        pmask = narc.read(pf)
+        else:
+            pmask = narc.read(pf)
         if pmask.shape != (H, W):
             raise ValueError(f'{nseg["segment_key"]} mask {pmask.shape} != {(H, W)}')
         a2c_there = {a: c for c, a in there.items()}
@@ -406,8 +415,12 @@ def backfill_sequence(
         # clip frames: segment k (L frames) + frame 0 of the next segment
         src = segment_video(key)
         frames = read_video_frames(src.video, size, src.start, L)
-        nsrc = segment_video(nseg['segment_key'])
-        frames += read_video_frames(nsrc.video, size, nsrc.start, 1)
+        # the next batch's first segment: batch-local names repeat (camXX_seg001 in every batch), so say which one
+        if narc is None:
+            frames += frames[-1:]   # no next clip: a stand-in frame L (nothing is prompted there)
+        else:
+            nsrc = segment_video(nseg['segment_key'], True) if narc is nxt else segment_video(nseg['segment_key'])
+            frames += read_video_frames(nsrc.video, size, nsrc.start, 1)
         if len(frames) != L + 1:
             raise RuntimeError(f'{key}: read {len(frames)} frames, expected {L + 1}')
         folder = os.path.join(work_dir, key)
