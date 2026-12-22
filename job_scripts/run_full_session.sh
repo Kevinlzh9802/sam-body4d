@@ -38,7 +38,7 @@ SESSION=${SESSION:?SESSION=1 or 2}
 BATCHES=${BATCHES:-1 2 3 4 5 6 7}
 STEPS=" ${STEPS:-prepare gapfill stage2 fit match stage1 boundary join} "
 CONTEXT=${CONTEXT:-120}
-PARTS=${PARTS:-8}
+PARTS=${PARTS:-16}   # fit parts: each fits 2 of ~32 people, ~5 h
 AFTER=${AFTER:-}
 X="--exclude=${EXCLUDE_NODES:-gpu03,gpu27}"
 # Side cameras 12-15 have the same numbers in both sessions: session 1 gets its own root (mv_s1), so no folder clashes

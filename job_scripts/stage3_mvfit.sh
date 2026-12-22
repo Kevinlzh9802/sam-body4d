@@ -105,7 +105,13 @@ n_frames=${NUM_FRAMES:-18000}
 if [ "$MERGE" = 1 ]; then
   MV_TIME_S=$(( 1500 + 60 * n_cams ))
 else
-  MV_TIME_S=$(( 1500 + 630 * n_cams * n_frames / 600 / ${PARTS:-1} ))
+  # parts split the people, not the frames: a full batch (18000 frames, 3 cameras) took 2-2.5 h per person on an A40
+  # (2026-12-22), ~300 s per person per 600 frames; SB4D_MV_PEOPLE people expected (32 in session 2 batch 2)
+  people=${SB4D_MV_PEOPLE:-32}
+  per_part=$(( (people + ${PARTS:-1} - 1) / ${PARTS:-1} ))
+  MV_TIME_S=$(( 1800 + per_part * n_frames / 600 * 300 ))
+  t_old=$(( 1500 + 630 * n_cams * n_frames / 600 / ${PARTS:-1} ))
+  [ "$MV_TIME_S" -ge "$t_old" ] || MV_TIME_S=$t_old
 fi
 export MV_TIME_S=$(( MV_TIME_S * ${#BATCH_NUMS[@]} ))
 # 4.2-4.3 GB measured with 6 and 8 cameras (600 frames), 6.2 GB with 2; the masks grow with frames x cameras.
