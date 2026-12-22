@@ -108,8 +108,10 @@ else
   MV_TIME_S=$(( 1500 + 630 * n_cams * n_frames / 600 / ${PARTS:-1} ))
 fi
 export MV_TIME_S=$(( MV_TIME_S * ${#BATCH_NUMS[@]} ))
-# 4.2-4.3 GB measured with 6 and 8 cameras (600 frames), 6.2 GB with 2; the masks grow with frames x cameras
-export MV_MEM="$(( (6500 + n_cams * n_frames / 600 * 30) * 105 / 100 ))M"
+# 4.2-4.3 GB measured with 6 and 8 cameras (600 frames), 6.2 GB with 2; the masks grow with frames x cameras.
+# Full batches (18000 frames): loading one camera's raw_mhr.pt peaks at ~5x its file size (cam03 batch 2, 1.7 GB file:
+# 8.6 GB), and -context loads the neighbour batches' files too; 9.4 GB ran out of memory with 3 cameras (2026-12-22)
+export MV_MEM="$(( (8000 + n_cams * n_frames / 600 * 400) * 105 / 100 ))M"
 STAGE=stage3_mvfit
 # No fit is lost to a time-out: 5 min before the limit SLURM sends USR1, the job requeues itself once, and the rerun
 # skips every person already fitted (stage3_mvfit.py checkpoints, parts/<pid>.pt). The log is appended to.
