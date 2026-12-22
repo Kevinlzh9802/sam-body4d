@@ -94,7 +94,10 @@ case "$PART" in
   p2)    PART_ARGS=(--frame-start "$FRAMES_PER_PART" --frame-end "$((FRAMES_PER_PART * 2))" --part-label p2) ;;
   p3)    PART_ARGS=(--frame-start "$((FRAMES_PER_PART * 2))" --frame-end "$((FRAMES_PER_PART * 3))" --part-label p3) ;;
   merge) PART_ARGS=(--merge) ;;
-  *)     die "Unknown -part: $PART (use p1, p2, p3 or merge)" ;;
+  r[0-9]*-[0-9]*)   # any range of batch frames, e.g. r12000-13000 (end exclusive): reruns of a part in smaller pieces;
+                    # an explicit -part merge then joins them (auto-merge counts parts of the piece's size)
+         rs=${PART#r}; PART_ARGS=(--frame-start "${rs%-*}" --frame-end "${rs#*-}" --part-label "$PART") ;;
+  *)     die "Unknown -part: $PART (use p1, p2, p3, r<start>-<end> or merge)" ;;
 esac
 case "$PART" in
   "")    ;;
