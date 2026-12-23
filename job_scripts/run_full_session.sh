@@ -4,7 +4,7 @@
 #            projected cameras: raw-footage clips (mv_extra_cams.sh -step segments)
 #   gapfill  consistency repair + gap-fill of the annotated top cameras' masks (4TU Stage 1; cam05 from its manual-box
 #            Stage 1) -> $MV/stage1_fit_full/<seq>                                     (the fit's masks)
-#   stage2   Stage 2 -fisheye on every frame of those cameras, 3 parts of 6000 frames  -> $MV/mhr_raw_fisheye_full
+#   stage2   Stage 2 -fisheye on every frame of those cameras, in STAGE2_PIECE-frame jobs -> $MV/mhr_raw_fisheye_full
 #   fit      one continuous fit of the batch from those cameras (-parts, then -merge), CONTEXT frames of the
 #            neighbouring batches included on both sides                               -> $MV/mvfit/s<S>b<BB>_full
 #   match    every camera of the session: prompts from the fit at frame 0 and every 2 s, only for people not tracked
@@ -40,6 +40,9 @@ STEPS=" ${STEPS:-prepare gapfill stage2 fit match stage1 boundary join} "
 CONTEXT=${CONTEXT:-120}
 PARTS=${PARTS:-16}   # fit parts: each fits 2 of ~32 people, ~5 h
 AFTER=${AFTER:-}
+STAGE2_PIECE=${STAGE2_PIECE:-2000}   # Stage 2 frames per job: no resume, and jobs die when DAIC loses the share
+PREV_BATCH=${PREV_BATCH:-}           # a batch already done before this call: boundary step for it from the first batch
+JOIN_FIRST=${JOIN_FIRST:-}           # join from this (already fitted) batch instead of the first batch of this call
 X="--exclude=${EXCLUDE_NODES:-gpu03,gpu27}"
 # Side cameras 12-15 have the same numbers in both sessions: session 1 gets its own root (mv_s1), so no folder clashes
 case $SESSION in
@@ -94,16 +97,17 @@ for b in $BATCHES; do
   if has stage2; then
     for c in $FITCAMS; do
       ids=()
-      for part in p1 p2 p3; do   # the last part to finish merges
+      for s0 in $(seq 0 "$STAGE2_PIECE" 17999); do   # the last piece to finish merges (auto-merge counts the pieces)
+        part=r$s0-$((s0 + STAGE2_PIECE))
         ids+=("$(bash job_scripts/stage2_sam3body.sh -fisheye -cam "$c" -b "$b" -part "$part" -batch_size 8 \
-                  -sbatch "$X --time=24:00:00 $(dep "${G[$b,$c]:-}" "${P[$b,$c]:-}")" 2>&1 | jid)")
+                  -sbatch "$X --time=12:00:00 $(dep "${G[$b,$c]:-}" "${P[$b,$c]:-}")" 2>&1 | jid)")
       done
       S2[$b,$c]="${ids[*]}"
     done
   fi
 done
 
-prev=""
+prev=$PREV_BATCH
 for b in $BATCHES; do
   B=$(printf '%02d' "$b")
   label="s${SESSION}b${B}_full"
@@ -152,7 +156,7 @@ done
 # join: continuous 3D keypoints over the batches of this call (CPU), after all their fits
 if has join; then
   fl=(); for b in $BATCHES; do fl+=(${F[$b]:-}); done
-  first=$(echo $BATCHES | awk '{print $1}'); last=$(echo $BATCHES | awk '{print $NF}')
+  first=${JOIN_FIRST:-$(echo $BATCHES | awk '{print $1}')}; last=$(echo $BATCHES | awk '{print $NF}')
   jj=$(env -u SB4D_MV_ROOT bash job_scripts/backfill.sh -step join -b "$first-$last" \
          -py "--fit-pattern $MV/mvfit/s${SESSION}b{b:02d}_full --context $CONTEXT" \
          -sbatch "$X $(dep ${fl[@]+"${fl[@]}"})" 2>&1 | jid)

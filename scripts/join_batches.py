@@ -101,10 +101,17 @@ def main():
                 oidx = {int(f) + shift: i for i, f in enumerate(o['frames'])}   # other fit's frames in ours
                 sidx = {int(f): i for i, f in enumerate(d['frames'])}           # ours, context included
                 n = 0
-                for f in range(lo, lo + 2 * N):
-                    if f not in row or f not in oidx or f not in sidx:
-                        continue
+                avail = [f for f in range(lo, lo + 2 * N) if f in row and f in oidx and f in sidx]
+                # Only one fit covers the overlap (e.g. the earlier batch was fitted before the later one's Stage 2
+                # existed, so it has no context after its end): the blend then runs over the N frames on our side,
+                # fully from one fit to the other, and the other batch keeps its own values: no step at the boundary
+                half = 0 if avail and max(avail) < lo + N else (1 if avail and min(avail) >= lo + N else None)
+                one_sided = half is not None and not any(            # our fit has no context on the far side
+                    lo + (1 - half) * N <= int(f) < lo + (2 - half) * N for f in d['frames'])
+                for f in avail:
                     w = (f - lo + 0.5) / (2 * N)       # share of the later batch's fit
+                    if one_sided:
+                        w = (f - lo - half * N + 0.5) / N
                     w_other = w if side == 'blended_after' else 1 - w
                     for k in KEYS:
                         vals[k][row[f]] = (1 - w_other) * d[k][sidx[f]] + w_other * o[k][oidx[f]]
