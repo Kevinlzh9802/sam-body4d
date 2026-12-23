@@ -31,7 +31,9 @@ import argparse
 import gc
 import glob
 import json
+import ctypes
 import os
+import resource
 import re
 import time
 from typing import Dict, List, Optional, Tuple, Any
@@ -137,6 +139,12 @@ def bbox_xywh_to_rel(bbox_xywh: List[float], width: int, height: int) -> np.ndar
 # Propagation / mask saving
 # ---------------------------------------------------------------------------
 
+def _rss_gb() -> float:
+    """Current resident memory of this process, GB."""
+    with open("/proc/self/statm") as fh:
+        return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1e9
+
+
 def save_masklets(
     predictor,
     inference_state,
@@ -158,7 +166,7 @@ def save_masklets(
         reverse=False, propagate_preflight=True,
     ):
         video_segments[int(frame_idx)] = {
-            oid: (video_res_masks[i] > 0.0).cpu().float().numpy()
+            oid: (video_res_masks[i] > 0.0).cpu().numpy()   # bool: float32 was ~17 GB a clip with 14 people
             for i, oid in enumerate(obj_ids)
         }
 
@@ -320,6 +328,10 @@ def process_single_segment(
 
     del inference_state
     gc.collect()
+    try:   # hand freed heap memory back to the system: glibc keeps it otherwise, and RSS grew ~4 GB a clip
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -499,7 +511,20 @@ def main():
     segment_id_mappings: List[Dict[str, Any]] = []
     all_actual_ids: set = set()
     cumulative_frame_offset = 0
-    all_vis_frames: List[np.ndarray] = []
+    all_vis_frames: List[np.ndarray] = []   # stays empty: the frames go to vis_writer clip by clip
+    # The mask video is written clip by clip: holding a batch's frames (18000 x 960x540 RGB, ~28 GB) ran out of memory
+    vis_writer = None
+
+    def write_vis(frames):
+        nonlocal vis_writer
+        if not frames:
+            return
+        if vis_writer is None:
+            import imageio
+            vis_writer = imageio.get_writer(os.path.join(output_dir, "video_mask.mp4"), fps=int(fps), format="FFMPEG",
+                                            codec="libx264", pixelformat="yuv420p")
+        for img in frames:
+            vis_writer.append_data(np.ascontiguousarray(img[..., :3], dtype=np.uint8))
 
     for seg_idx, seg_path in enumerate(segment_paths):
         segment_key = _segment_key_from_path(seg_path)
@@ -556,9 +581,11 @@ def main():
             offload_to_cpu=args.offload_to_cpu,
             cam_res_scale=float(args.cam_res_scale),
         )
-        all_vis_frames.extend(vis_frames)
+        write_vis(vis_frames)
+        del vis_frames
         all_actual_ids.update(seg_c2a.values())
-        print(f"[INFO]   Saved {num_saved} frames for segment {seg_idx}.")
+        print(f"[INFO]   Saved {num_saved} frames for segment {seg_idx}. "
+              f"RSS {_rss_gb():.1f} GB (peak {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.1f} GB)")
 
         segment_id_mappings.append({
             "segment_key": segment_key,
@@ -573,6 +600,9 @@ def main():
         })
         cumulative_frame_offset += seg_total_frames
 
+    if vis_writer is not None:
+        vis_writer.close()
+        print(f"\n[INFO] Combined mask video saved to: {os.path.join(output_dir, 'video_mask.mp4')}")
     # Save everything
     save_batch_outputs(
         output_dir=output_dir,
