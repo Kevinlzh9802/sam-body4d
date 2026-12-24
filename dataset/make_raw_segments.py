@@ -57,9 +57,15 @@ def main() -> None:
     segs = parse_range(args.segments, n_seg) if args.segments else list(range(1, n_seg + 1))
     first = (args.batch - 1) * cc.BATCH_FRAMES
     rows = []
+    n_session = len(table['file'])
     for s in segs:
         start = first + (s - 1) * SEG_FRAMES
-        reader = cc.RawVideoReader(args.cam, start, SEG_FRAMES, table=table)
+        # the recording ends in the session's last clip (batch 7): that clip stops at the camera's last frame
+        seg_n = min(SEG_FRAMES, n_session - start)
+        if seg_n <= 0:
+            print(f'[INFO] segment {s}: past the end of the session ({n_session} frames), skipped', flush=True)
+            continue
+        reader = cc.RawVideoReader(args.cam, start, seg_n, table=table)
         w, h = round(reader.width * args.scale), round(reader.height * args.scale)
         path = os.path.join(out_dir, f'cam{args.cam:02d}_seg{s:03d}.mp4')
         cmd = [cc.ffmpeg_exe(), '-nostdin', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{w}x{h}',
@@ -73,15 +79,15 @@ def main() -> None:
             proc.stdin.write(frame.tobytes())
             n += 1
         proc.stdin.close()
-        if proc.wait() != 0 or n != SEG_FRAMES:
-            raise SystemExit(f'[ERROR] {path}: ffmpeg exit {proc.returncode}, {n}/{SEG_FRAMES} frames')
+        if proc.wait() != 0 or n != seg_n:
+            raise SystemExit(f'[ERROR] {path}: ffmpeg exit {proc.returncode}, {n}/{seg_n} frames')
         os.replace(path + '.part.mp4', path)
-        sl = slice(start, start + SEG_FRAMES)
+        sl = slice(start, start + seg_n)
         dt = table['dt'][sl]
-        rows.append({'segment': s, 'session_frames': [start, start + SEG_FRAMES - 1],
+        rows.append({'segment': s, 'session_frames': [start, start + seg_n - 1],
                      'raw_files': sorted({table['files'][i] for i in table['file'][sl]}),
                      'max_abs_dt_s': float(np.abs(dt).max())})
-        print(f'[INFO] {path}: session frames {start}-{start + SEG_FRAMES - 1}, raw {rows[-1]["raw_files"]}, '
+        print(f'[INFO] {path}: session frames {start}-{start + seg_n - 1}, raw {rows[-1]["raw_files"]}, '
               f'world-time error up to {rows[-1]["max_abs_dt_s"] * 1000:.1f} ms', flush=True)
     meta_path = os.path.join(out_dir, 'frame_table.json')
     old = json.load(open(meta_path)) if os.path.exists(meta_path) else {'segments': []}

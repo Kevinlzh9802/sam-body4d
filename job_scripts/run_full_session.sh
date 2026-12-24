@@ -26,6 +26,7 @@
 #                set between steps submitted in the same call)
 #   CONTEXT      frames of overlap with each neighbouring batch in the fits and the join (default 120 = 2 s)
 #   PARTS        fit array size (people split over tasks), default 8
+#   ONLY_CAMS    only these cameras for the per-camera steps (resubmitting after a failure)
 #   AFTER        job ids (a:b:c) every submitted job also waits for, e.g. steps still running when resuming
 #   EXCLUDE_NODES  default gpu03,gpu27 (nodes that failed every job)
 #   SB4D_DRY_RUN=1 prints the sbatch commands only
@@ -51,6 +52,13 @@ case $SESSION in
   2) FITCAMS="1 3 5"; PROJ="2 4 12 13 14 15"; FITLIST=01,03,05; OFFS=(-- --frame-offset cam05=7); MV=$BF/mv ;;
   *) echo "SESSION must be 1 or 2" >&2; exit 2 ;;
 esac
+# ONLY_CAMS: only these cameras (e.g. "12 13 14") for the per-camera steps, to resubmit some after a failure
+if [ -n "${ONLY_CAMS:-}" ]; then
+  keep() { local o=() c; for c in $1; do [[ " $ONLY_CAMS " == *" $c "* ]] && o+=("$c"); done; echo "${o[*]:-}"; }
+  FITCAMS=$(keep "$FITCAMS"); PROJ=$(keep "$PROJ")
+fi
+# the session's root must exist before any job starts: a job only mounts it if it exists then
+[ "${SB4D_DRY_RUN:-0}" = 1 ] || mkdir -p "$MV"
 export SB4D_CODE_HOST=$BF/code SB4D_MV_ROOT=$MV SB4D_GPU=nvidia_a40 SB4D_SIDE_SESSION=$SESSION
 export SB4D_STAGE1_DIR=$MV/stage1_fit_full SB4D_FISHEYE_RAW_NAME=mhr_raw_fisheye_full
 # our frame archives first: the 4TU cam05 images.zip holds the old 25 fps frames at 1920x1080
