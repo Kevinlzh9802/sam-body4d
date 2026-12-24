@@ -51,7 +51,7 @@ AFTER_ANY=${AFTER_ANY:-}   # job ids every submitted job waits for to end, howev
 STAGE2_PIECE=${STAGE2_PIECE:-2000}   # Stage 2 frames per job: no resume, and jobs die when DAIC loses the share
 PREV_BATCH=${PREV_BATCH:-}           # a batch already done before this call: boundary step for it from the first batch
 JOIN_FIRST=${JOIN_FIRST:-}           # join from this (already fitted) batch instead of the first batch of this call
-X="--exclude=${EXCLUDE_NODES:-gpu03,gpu27}"
+X="--exclude=${EXCLUDE_NODES:-gpu03,gpu09,gpu27}"   # gpu09: Stage 2 died there silently twice
 # Side cameras 12-15 have the same numbers in both sessions: session 1 gets its own root (mv_s1), so no folder clashes
 case $SESSION in
   1) FITCAMS="6 8 10"; PROJ="7 9 12 13 14 15"; FITLIST=06,08,10; OFFS=(); MV=$BF/mv_s1 ;;
@@ -151,11 +151,26 @@ for b in $BATCHES; do
     # -context: CONTEXT frames of the neighbouring batches on each side (their Stage 2, where it exists when the fit
     # runs), for the join. Own Stage 2: afterok. The neighbours' Stage 2 (submitted or seeded): afterany, so that a
     # failed piece of a neighbour does not cancel this fit (it then runs with less or no context on that side)
-    own=(); nbr=()
-    for c in $FITCAMS; do own+=(${S2[$b,$c]:-}); nbr+=(${S2[$((b - 1)),$c]:-} ${S2[$((b + 1)),$c]:-}); done
+    own=(); nbr=(); files=()
+    for c in $FITCAMS; do
+      own+=(${S2[$b,$c]:-}); nbr+=(${S2[$((b - 1)),$c]:-} ${S2[$((b + 1)),$c]:-})
+      files+=("$MV/mhr_raw_fisheye_full/$(printf 'cam%02d_batch%02d' "$c" "$b")/raw_mhr.pt")
+    done
+    # gate: after the batch's own Stage 2 pieces end however they end, waits (up to 24 h) for its raw_mhr.pt files,
+    # so that a failed piece resubmitted by hand does not cancel the fit and the rest of the chain
+    # (always: a piece resubmitted by hand may be in no list here)
+    gate=""
+    if true; then
+      gcmd=(sbatch --account="${SB4D_ACCOUNT:-daic-eemcs-insy-prb}" --partition=all --cpus-per-task=1 --mem=1G
+            --time=25:00:00 --job-name=sb4d_gate_cosilab
+            --output="$BF/code/logs/slurm_%j.out" --error="$BF/code/logs/slurm_%j.err"
+            $(AFTER= DEP_ANY="${own[*]}" dep) job_scripts/wait_files.sh 24 "${files[@]}")
+      if [ "${SB4D_DRY_RUN:-0}" = 1 ]; then echo "[DRY-RUN] ${gcmd[*]}" >&2; else gate=$("${gcmd[@]}" 2>&1 | jid); fi
+      echo "batch $B: Stage 2 gate $gate"
+    fi
     a=$(bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$FITLIST" \
           -parts "$PARTS" -label "$label" -context "$CONTEXT" \
-          -sbatch "$X $(DEP_ANY="${nbr[*]:-}" dep ${own[@]+"${own[@]}"})" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
+          -sbatch "$X $(DEP_ANY="${nbr[*]:-}" dep $gate)" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
     F[$b]=$(bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$FITLIST" -merge -label "$label" \
               -context "$CONTEXT" -sbatch "$X $(dep "$a")" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
     echo "batch $B: fit parts $a merge ${F[$b]}"; seed_out F "$b" "${F[$b]}"
