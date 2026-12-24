@@ -61,6 +61,10 @@ def main() -> None:
                     help='batch boundary (run_full_session.sh): write the result back into the input folder (its masks '
                          'and JSONs replaced; report as backfill_report_boundary.json), e.g. with --segments 29 once '
                          'the next batch\'s Stage 1 exists')
+    ap.add_argument('--carry-from-prev', action='store_true',
+                    help='batch seam: only carry the people on the previous batch\'s last frame forward into this '
+                         'batch\'s first clips (utils/backfill.py prev_seq_in, carry_only); with --replace the report '
+                         'is backfill_report_carry.json')
     ap.add_argument('--dry-run', action='store_true', help='no SAM-3: list the people to fill per segment')
     args = ap.parse_args()
 
@@ -68,14 +72,14 @@ def main() -> None:
     cfg = BackfillConfig(empty_run=args.empty_run, max_covered=args.max_covered, offload_to_cpu=args.offload_to_cpu)
 
     def segment_video_for(seq):
-        def f(key: str, next_batch: bool = False) -> SegmentSource:
+        def f(key: str, next_batch: int = 0) -> SegmentSource:   # True / 1: next batch, -1: previous batch
             if args.video_layout == 'cam':   # session-wide segment numbers: the key alone is enough
                 return SegmentSource(os.path.join(args.video_root, cam, f'{key}.mp4'))
             # seq layout: the next batch's first segment lives in the next batch's folder (batch-local numbers
             # repeat: camXX_seg001 is in every batch); older folders held it next to the batch's own segments
-            b = int(seq[-2:]) + (1 if next_batch else 0)
+            b = int(seq[-2:]) + int(next_batch)
             p = os.path.join(args.video_root, f'{cam}_batch{b:02d}', f'{key}.mp4')
-            if next_batch and not os.path.exists(p):
+            if next_batch == 1 and not os.path.exists(p):
                 p = os.path.join(args.video_root, seq, f'{key}.mp4')
             return SegmentSource(p)
         return f
@@ -93,6 +97,10 @@ def main() -> None:
         seq_in = os.path.join(args.in_root, seq)
         nxt = os.path.join(args.in_root, f'{cam}_batch{b + 1:02d}')
         nxt = nxt if os.path.exists(os.path.join(nxt, 'id_mapping.json')) else None
+        prv = os.path.join(args.in_root, f'{cam}_batch{b - 1:02d}') if args.carry_from_prev else None
+        if prv and not os.path.exists(os.path.join(prv, 'id_mapping.json')):
+            print(f'[WARN] {seq}: no previous batch {prv}; nothing to carry')
+            continue
         if args.dry_run:
             with open(os.path.join(seq_in, 'id_mapping.json')) as fh:
                 segs = json.load(fh)['segments']
@@ -121,7 +129,7 @@ def main() -> None:
         rep = backfill_sequence(
             predictor, seq_in, seq_out, segment_video_for(seq), next_seq_in=nxt, cfg=cfg,
             segments=parse_spec(args.segments) if args.segments else None, agree_sample=args.agree_sample,
-            work_dir=args.work_dir)
+            work_dir=args.work_dir, prev_seq_in=prv, carry_only=bool(prv))
         if args.consistency:
             import shutil
             shutil.copyfile(os.path.join(seq_in, 'consistency_report.json'),
@@ -129,7 +137,8 @@ def main() -> None:
         if args.replace:
             import shutil
             names = {'masks.zip': 'masks.zip', 'id_mapping.json': 'id_mapping.json', 'mask_bbox.json': 'mask_bbox.json',
-                     'masklets_meta.json': 'masklets_meta.json', 'backfill_report.json': 'backfill_report_boundary.json',
+                     'masklets_meta.json': 'masklets_meta.json',
+                     'backfill_report.json': 'backfill_report_carry.json' if prv else 'backfill_report_boundary.json',
                      'consistency_report.json': 'consistency_report_boundary.json'}
             for a, b in names.items():
                 if os.path.exists(os.path.join(seq_out, a)):

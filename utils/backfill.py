@@ -175,7 +175,8 @@ def track_backward(
     """Prompt `prompts` (actual id -> HxW bool mask) at `prompt_frame` of the JPEG folder, propagate in reverse to 0.
 
     forward(local_frame) -> HxW uint8 forward mask of that frame (0 = background), used for the stop rule.
-    stop_at: actual id -> local frame; the track ends there ('joined_own_track', that frame and before not kept).
+    stop_at: actual id -> local frame; the track ends there ('joined_own_track', that frame and before not kept;
+             with reverse=False that frame and after).
     passable(local_frame, actual id) -> forward ids (consecutive) not counted as covering for the stop rule.
     Returns actual id -> Track with the packed masks of the frames kept (local frames < prompt_frame).
     """
@@ -211,7 +212,8 @@ def track_backward(
             t = by_sam[int(oid)]
             if not t.alive:
                 continue
-            if stop_at and t.actual_id in stop_at and f <= stop_at[t.actual_id]:
+            if stop_at and t.actual_id in stop_at and ((f <= stop_at[t.actual_id]) if reverse
+                                                        else (f >= stop_at[t.actual_id])):
                 t.alive, t.end_reason, t.end_frame = False, 'joined_own_track', f
                 continue
             m = masks[i, 0]
@@ -306,6 +308,8 @@ def backfill_sequence(
     agree_sample: int = 0,
     work_dir: Optional[str] = None,
     log: Callable[[str], None] = print,
+    prev_seq_in: Optional[str] = None,
+    carry_only: bool = False,
 ) -> Dict:
     """Backward gap-fill of one Stage 1 output folder `seq_in`, written to `seq_out`.
 
@@ -315,16 +319,23 @@ def backfill_sequence(
     segments: 0-based indices of the segments to process (default all); others are copied unchanged.
     agree_sample: number of filled segments in which people prompted in both k and k+1 are also tracked backward
                   (not written) and compared with their forward masks (IoU), as a check of the method.
+    prev_seq_in: the previous batch's folder: people on its last frame (away from the edge) with no prompt in this
+                 batch's first clip are carried forward into it, and on through the next clips while they stay
+                 unprompted (max_chain), as the forward carry does between clips of one batch; segment_video gets -1
+                 as its second argument for the previous batch's last segment.
+    carry_only: only that carry from the previous batch (the batch's own gap-fill ran already in its Stage 1).
     Returns the report (also written to seq_out/backfill_report.json).
     """
     arc = MaskArchive(seq_in)
     nxt = MaskArchive(next_seq_in) if next_seq_in else None
+    prv = MaskArchive(prev_seq_in) if prev_seq_in else None
     W, H = size
     segs = arc.segments
     todo = set(range(len(segs))) if segments is None else set(segments)
     os.makedirs(seq_out, exist_ok=True)
     work_dir = work_dir or tempfile.mkdtemp(prefix='backfill_')
     report: Dict = {'input': os.path.abspath(seq_in), 'next_input': next_seq_in and os.path.abspath(next_seq_in),
+                    'prev_input': prev_seq_in and os.path.abspath(prev_seq_in), 'carry_only': carry_only,
                     'config': cfg.__dict__, 'segments': []}
     changed: Dict[int, bytes] = {}
     new_segments = json.loads(json.dumps(segs))
@@ -336,6 +347,10 @@ def backfill_sequence(
 
     for k in range(len(segs) - 1, -1, -1):
         seg = segs[k]
+        if carry_only:
+            report['segments'].append({'segment_key': seg['segment_key'], 'frame_start': int(seg['frame_start']),
+                                       'frame_end': int(seg['frame_end']), 'filled': []})
+            continue
         carried, carry = carry, {}
         key = seg['segment_key']
         f0, f1 = int(seg['frame_start']), int(seg['frame_end'])
@@ -560,20 +575,41 @@ def backfill_sequence(
         cur = lambda g: np.array(Image.open(io.BytesIO(changed[g]))) if g in changed else arc.read(g)
         depth_of: Dict[Tuple[int, int], int] = {}
         recs = {r['segment_key']: r for r in report['segments']}
-        for k in range(len(segs) - 1):
-            if k not in todo and k + 1 not in todo:
-                continue
-            seg, nseg = new_segments[k], new_segments[k + 1]
+        for k in range(-1 if prv is not None else 0, len(segs) - 1):
+            if k < 0:   # from the previous batch's last clip into this batch's first
+                if 0 not in todo or not prv.segments:
+                    continue
+                seg, nseg, src_arc = prv.segments[-1], new_segments[0], prv
+                seg_src = segment_video(seg['segment_key'], -1)
+            else:
+                if k not in todo and k + 1 not in todo:
+                    continue
+                seg, nseg, src_arc = new_segments[k], new_segments[k + 1], arc
+                seg_src = segment_video(seg['segment_key'])
             f1, g0, g1 = int(seg['frame_end']), int(nseg['frame_start']), int(nseg['frame_end'])
-            if not arc.has(f1) or not arc.has(g0):
+            if not src_arc.has(f1) or not arc.has(g0):
                 continue
-            last = cur(f1)
+            last = prv.read(f1) if k < 0 else cur(f1)
             here = seg_c2a(seg)
             there_ids = set(seg_c2a(nseg).values())
-            prompts, dep = {}, {}
+            prompts, dep, stops = {}, {}, {}
             for c, a in here.items():
-                if a == -2 or a in there_ids:
+                if a == -2:
                     continue
+                if a in there_ids:
+                    # From the previous batch only: someone this batch prompts later in its first clip (and whose own
+                    # mask starts after frame 0, e.g. its backward fill fell short) is carried until that mask starts
+                    if k >= 0:
+                        continue
+                    cids = {cc for cc, aa in seg_c2a(nseg).items() if aa == a}
+                    own = next((g for g in range(g0, g1 + 1) if arc.has(g) and np.isin(cur(g), list(cids)).any()),
+                               None)
+                    if own == g0:
+                        continue
+                    if own is not None:
+                        stops[a] = own - g0 + 1   # local frame of the folder (frame 0 = the previous batch's last)
+                if carry_only and k >= 0 and depth_of.get((k, a), 0) == 0:
+                    continue   # only the people carried from the previous batch
                 m = last == c
                 if m.sum() < max(cfg.min_area, 500):   # people leaving at the edge end by themselves (left_view)
                     continue
@@ -585,8 +621,7 @@ def backfill_sequence(
                 continue
             L = g1 - g0 + 1
             src = segment_video(nseg['segment_key'])
-            frames = read_video_frames(segment_video(seg['segment_key']).video, size,
-                                       segment_video(seg['segment_key']).start + (f1 - int(seg['frame_start'])), 1)
+            frames = read_video_frames(seg_src.video, size, seg_src.start + (f1 - int(seg['frame_start'])), 1)
             frames += read_video_frames(src.video, size, src.start, L)
             if len(frames) != L + 1:
                 continue
@@ -609,7 +644,8 @@ def backfill_sequence(
                 return nm2 | {c for c, m in med_area.items() if m >= cfg.min_area and ar[c] > cfg.swollen * m}
 
             tracks = track_backward(predictor, folder, 0, prompts, fwd_mask, cfg,
-                                    passable=lambda i, a: sw(i), reverse=False)
+                                    passable=lambda i, a: sw(i), reverse=False,
+                                    stop_at={a: v for a, v in stops.items() if a in prompts})
             shutil.rmtree(folder, ignore_errors=True)
             c2a_new = seg_c2a(nseg)
             next_c = max(c2a_new.keys(), default=0) + 1

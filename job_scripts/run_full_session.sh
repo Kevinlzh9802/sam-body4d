@@ -11,6 +11,7 @@
 #            yet in the clip (annotated cameras keep their manual frame-0 boxes)  -> $MV/video_frame_annotations_full
 #   stage1   Stage 1 + consistency repair + gap-fill + -2 cleanup                     -> $MV/sam3_output_full/<seq>
 #   boundary each batch's last clip gap-filled and repaired from the next batch's first clip (written back in place)
+#   carry    people on the previous batch's last frame that the batch's first-clip prompts miss, carried forward into it
 #   join     the batches' fits joined: 3D keypoints blended over the CONTEXT frames around each boundary, one floor
 #            frame for the session                                                     -> <fit>/world_joined/
 # The final 3D bodies then come from a fit with all cameras' Stage 2 on these masks (not chained here: run it after
@@ -36,7 +37,7 @@ TU=/tudelft.net/staff-umbrella/CosiLabExternal/4TU_upload/processed/keypoints
 cd "$BF/code"
 SESSION=${SESSION:?SESSION=1 or 2}
 BATCHES=${BATCHES:-1 2 3 4 5 6 7}
-STEPS=" ${STEPS:-prepare gapfill stage2 fit match stage1 boundary join} "
+STEPS=" ${STEPS:-prepare gapfill stage2 fit match stage1 boundary carry join} "
 CONTEXT=${CONTEXT:-120}
 PARTS=${PARTS:-16}   # fit parts: each fits 2 of ~32 people, ~5 h
 AFTER=${AFTER:-}
@@ -71,7 +72,7 @@ dep() { local d=() j; for j in "$@" ${AFTER//:/ }; do [ -n "$j" ] && d+=("$j"); 
 
 # Two passes over the batches, so that a batch's fit can wait for its neighbours' Stage 2 (-context) and a batch's
 # boundary gap-fill for the next batch's Stage 1.
-declare -A P=() G=() S2=() F=() S1=()
+declare -A P=() G=() S2=() F=() S1=() K=()
 for b in $BATCHES; do
   if has prepare; then
     for c in $FITCAMS; do
@@ -145,10 +146,20 @@ for b in $BATCHES; do
       j=$(env -u SB4D_MV_ROOT bash job_scripts/backfill.sh -step backfill -cam "$c" -b "$prev" -segments 29 -agree 0 \
             -in "$MV/sam3_output_full" -out "$MV/_boundary_work" -vroot "$MV/video_segs_10s" \
             -py "--consistency --replace --video-layout seq" \
-            -sbatch "$X --mem=64G --time=3:00:00 $(dep "${S1[$prev,$c]:-}" "$s")" 2>&1 | jid)
+            -sbatch "$X --mem=64G --time=3:00:00 $(dep "${S1[$prev,$c]:-}" "${K[$prev,$c]:-}" "$s")" 2>&1 | jid)
+    fi
+    # carry: people on the previous batch's last frame that this batch's prompts miss (side cameras: people standing
+    # in a crowd) carried forward into this batch's first clips, written into this batch's Stage 1 folder
+    k=""
+    if has carry && [ -n "$prev" ] && [ "$prev" = $((b - 1)) ]; then
+      k=$(env -u SB4D_MV_ROOT bash job_scripts/backfill.sh -step backfill -cam "$c" -b "$b" -segments 0-6 -agree 0 \
+            -in "$MV/sam3_output_full" -out "$MV/_carry_work" -vroot "$MV/video_segs_10s" \
+            -py "--carry-from-prev --replace --video-layout seq" \
+            -sbatch "$X --mem=64G --time=3:00:00 $(dep "$s" "$j" "${S1[$prev,$c]:-}")" 2>&1 | jid)
+      K[$b,$c]=$k
     fi
     echo "batch $B cam$c: prepare ${P[$b,$c]:-} gapfill ${G[$b,$c]:-} stage2 ${S2[$b,$c]:-} match $m stage1 $s" \
-         "boundary(batch $prev) $j"
+         "boundary(batch $prev) $j carry $k"
   done
   prev=$b
 done
