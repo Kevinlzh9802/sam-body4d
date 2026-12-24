@@ -344,6 +344,21 @@ def main() -> None:
 
     is_partial = args.frame_start is not None or args.frame_end is not None
 
+    # A piece whose part file exists is done (a resubmitted chain reruns every piece): nothing to do, except the merge
+    # if all pieces are there and no raw_mhr.pt yet (18000-frame batches; the session's last batch has fewer frames,
+    # in as many pieces)
+    if is_partial and args.part_label and not args.out:
+        done = os.path.join(output_dir, "raw_mhr_parts", f"raw_mhr_part_{args.part_label}.pt")
+        if os.path.exists(done):
+            print(f"[INFO] {done} exists: piece done before, skipped")
+            step = (args.frame_end or 0) - (args.frame_start or 0)
+            if step > 0 and not os.path.exists(os.path.join(output_dir, "raw_mhr.pt")) and \
+                    all_parts_ready(output_dir, num_expected_parts(18000, step)):
+                print("[INFO] all pieces there and no raw_mhr.pt: merging")
+                _, merged_frames, merged_meta = merge_raw_mhr_parts(output_dir)
+                _run_post_merge(output_dir, merged_frames, merged_meta)
+            return
+
     t0 = time.time()
 
     # Auto-extract from zip archives (next to them, or to a temp dir for read-only inputs)

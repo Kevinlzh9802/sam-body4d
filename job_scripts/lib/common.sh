@@ -212,5 +212,27 @@ run_in_container() {
     mkdir -p "$CONTAINER_HOME_HOST"
     trap 'rm -rf "$CONTAINER_HOME_HOST"' EXIT
   fi
-  "${cmd[@]}"
+  # Retries (SB4D_RETRIES, default 2 in a SLURM job): DAIC loses the /tudelft.net share now and then, and the run then
+  # dies without a Python traceback (the image or its files vanish under it). A run that ends in a traceback is a real
+  # error and is not retried. Before a retry: wait until the image and the output root are readable again.
+  local tries=$(( ${SB4D_RETRIES:-$([ -n "${SLURM_JOB_ID:-}" ] && echo 2 || echo 0)} + 1 )) t rc errf
+  errf=$(mktemp "${TMPDIR:-/tmp}/sb4d_err.XXXXXX")
+  for (( t = 1; t <= tries; t++ )); do
+    : > "$errf"
+    "${cmd[@]}" 2> >(tee -a "$errf" >&2)
+    rc=$?
+    wait   # the tee
+    [ "$rc" -ne 0 ] || { rm -f "$errf"; return 0; }
+    if grep -q '^Traceback' "$errf" || [ "$t" -eq "$tries" ]; then
+      rm -f "$errf"; return "$rc"
+    fi
+    echo "[WARN] $(date '+%F %T') run ended with exit $rc and no traceback (try $t of $tries): waiting for the share" >&2
+    local w
+    for w in $(seq 1 72); do
+      [ -r "$SIF_PATH" ] && { [ -z "${MV_ROOT:-}" ] || [ -d "$MV_ROOT" ]; } && break
+      sleep 300
+    done
+    sleep 60
+    echo "[INFO] $(date '+%F %T') retrying" >&2
+  done
 }

@@ -28,6 +28,11 @@
 #   PARTS        fit array size (people split over tasks), default 8
 #   ONLY_CAMS    only these cameras for the per-camera steps (resubmitting after a failure)
 #   AFTER        job ids (a:b:c) every submitted job also waits for, e.g. steps still running when resuming
+#   AFTER_ANY    job ids every submitted job waits for to end, however they end
+#   SEED         file of job ids from earlier calls that are still queued, so steps of this call wait for them as if
+#                submitted here: lines "S2 <batch> <cam> <ids...>", "F <batch> <id>", "S1 <batch> <cam> <id>",
+#                "K <batch> <cam> <id>" (Stage 2 pieces, fit merge, Stage 1, carry)
+#   SEED_OUT     file this call appends the same lines to, for its own jobs (to seed a later call)
 #   EXCLUDE_NODES  default gpu03,gpu27 (nodes that failed every job)
 #   SB4D_DRY_RUN=1 prints the sbatch commands only
 # Session 1 has no measured camera time offsets (only cam05 of session 2: +7 frames); its top cameras are taken as
@@ -42,6 +47,7 @@ STEPS=" ${STEPS:-prepare gapfill stage2 fit match stage1 boundary carry join} "
 CONTEXT=${CONTEXT:-120}
 PARTS=${PARTS:-16}   # fit parts: each fits 2 of ~32 people, ~5 h
 AFTER=${AFTER:-}
+AFTER_ANY=${AFTER_ANY:-}   # job ids every submitted job waits for to end, however they end (e.g. running Stage 2 pieces)
 STAGE2_PIECE=${STAGE2_PIECE:-2000}   # Stage 2 frames per job: no resume, and jobs die when DAIC loses the share
 PREV_BATCH=${PREV_BATCH:-}           # a batch already done before this call: boundary step for it from the first batch
 JOIN_FIRST=${JOIN_FIRST:-}           # join from this (already fitted) batch instead of the first batch of this call
@@ -76,11 +82,32 @@ jid() {
   echo "$id"
 }
 has() { [[ "$STEPS" == *" $1 "* ]]; }
-dep() { local d=() j; for j in "$@" ${AFTER//:/ }; do [ -n "$j" ] && d+=("$j"); done; [ ${#d[@]} -eq 0 ] || { local IFS=:; echo "--dependency=afterok:${d[*]}"; }; }
+dep() {
+  local d=() a=() j out=""
+  for j in "$@" ${AFTER//:/ }; do [ -n "$j" ] && d+=("$j"); done
+  for j in ${AFTER_ANY//:/ } ${DEP_ANY:-}; do [ -n "$j" ] && a+=("$j"); done   # DEP_ANY: per call site
+  local IFS=:
+  [ ${#d[@]} -eq 0 ] || out="afterok:${d[*]}"
+  [ ${#a[@]} -eq 0 ] || out="${out:+$out,}afterany:${a[*]}"
+  [ -z "$out" ] || echo "--dependency=$out"
+}
 
 # Two passes over the batches, so that a batch's fit can wait for its neighbours' Stage 2 (-context) and a batch's
 # boundary gap-fill for the next batch's Stage 1.
 declare -A P=() G=() S2=() F=() S1=() K=()
+if [ -n "${SEED:-}" ]; then
+  # only jobs still queued (a finished job satisfies the wait anyway, and SLURM refuses one it has forgotten)
+  live=" $(squeue -u "$USER" -h -o '%i %F' 2>/dev/null | tr '\n' ' ') "
+  alive() { local o=() j; for j in $*; do [[ "$live" == *" $j "* ]] && o+=("$j"); done; echo "${o[*]:-}"; }
+  while read -r kind b c rest; do
+    case $kind in S2|S1|K) rest=$(alive $rest) ;; F) c=$(alive $c) ;; esac
+    case $kind in
+      S2) S2[$b,$c]="$rest" ;; S1) S1[$b,$c]=$rest ;; K) K[$b,$c]=$rest ;; F) F[$b]=$c ;; ''|'#'*) ;;
+      *) echo "SEED: unknown line '$kind $b $c $rest'" >&2; exit 2 ;;
+    esac
+  done < "$SEED"
+fi
+seed_out() { [ -z "${SEED_OUT:-}" ] || [ -z "${*: -1}" ] || echo "$*" >> "$SEED_OUT"; }
 for b in $BATCHES; do
   if has prepare; then
     for c in $FITCAMS; do
@@ -109,9 +136,9 @@ for b in $BATCHES; do
       for s0 in $(seq 0 "$STAGE2_PIECE" 17999); do   # the last piece to finish merges (auto-merge counts the pieces)
         part=r$s0-$((s0 + STAGE2_PIECE))
         ids+=("$(bash job_scripts/stage2_sam3body.sh -fisheye -cam "$c" -b "$b" -part "$part" -batch_size 8 \
-                  -sbatch "$X --time=12:00:00 $(dep "${G[$b,$c]:-}" "${P[$b,$c]:-}")" 2>&1 | jid)")
+                  -sbatch "$X --time=20:00:00 $(dep "${G[$b,$c]:-}" "${P[$b,$c]:-}")" 2>&1 | jid)")
       done
-      S2[$b,$c]="${ids[*]}"
+      S2[$b,$c]="${ids[*]}"; seed_out S2 "$b" "$c" "${ids[*]}"
     done
   fi
 done
@@ -122,14 +149,16 @@ for b in $BATCHES; do
   label="s${SESSION}b${B}_full"
   if has fit; then
     # -context: CONTEXT frames of the neighbouring batches on each side (their Stage 2, where it exists when the fit
-    # runs), for the join; it waits for the neighbours' Stage 2 submitted in this call
-    all=()
-    for nb in $((b - 1)) "$b" $((b + 1)); do for c in $FITCAMS; do all+=(${S2[$nb,$c]:-}); done; done
-    a=$(bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$FITLIST" -parts "$PARTS" -label "$label" \
-          -context "$CONTEXT" -sbatch "$X $(dep ${all[@]+"${all[@]}"})" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
+    # runs), for the join. Own Stage 2: afterok. The neighbours' Stage 2 (submitted or seeded): afterany, so that a
+    # failed piece of a neighbour does not cancel this fit (it then runs with less or no context on that side)
+    own=(); nbr=()
+    for c in $FITCAMS; do own+=(${S2[$b,$c]:-}); nbr+=(${S2[$((b - 1)),$c]:-} ${S2[$((b + 1)),$c]:-}); done
+    a=$(bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$FITLIST" \
+          -parts "$PARTS" -label "$label" -context "$CONTEXT" \
+          -sbatch "$X $(DEP_ANY="${nbr[*]:-}" dep ${own[@]+"${own[@]}"})" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
     F[$b]=$(bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$FITLIST" -merge -label "$label" \
               -context "$CONTEXT" -sbatch "$X $(dep "$a")" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
-    echo "batch $B: fit parts $a merge ${F[$b]}"
+    echo "batch $B: fit parts $a merge ${F[$b]}"; seed_out F "$b" "${F[$b]}"
   fi
   for c in $FITCAMS $PROJ; do
     case $c in
@@ -138,6 +167,7 @@ for b in $BATCHES; do
       *) margs="$MATCH_BASE" ;;
     esac
     m=""; s=""; j=""
+    has stage1 || s=${S1[$b,$c]:-}   # seeded: this batch's Stage 1 still queued from an earlier call
     if has match; then
       m=$(SB4D_MATCH_ARGS="$margs --mvfit-pattern $MV/mvfit/$label" bash job_scripts/mv_extra_cams.sh -step match \
             -cam "$c" -b "$b" -segments 1-30 -mvfit "$label" \
@@ -146,7 +176,7 @@ for b in $BATCHES; do
     if has stage1; then
       s=$(bash job_scripts/mv_extra_cams.sh -step stage1 -cam "$c" -b "$b" -backfill -mvfit "$label" \
             -sbatch "$X --time=24:00:00 --mem=100G $(dep "$m")" 2>&1 | jid)
-      S1[$b,$c]=$s
+      S1[$b,$c]=$s; seed_out S1 "$b" "$c" "$s"
     fi
     # boundary: the previous batch's last clip gap-filled (and repaired) from this batch's first clip, written back
     # into the previous batch's Stage 1 folder; needs both Stage 1 outputs
@@ -164,7 +194,7 @@ for b in $BATCHES; do
             -in "$MV/sam3_output_full" -out "$MV/_carry_work" -vroot "$MV/video_segs_10s" \
             -py "--carry-from-prev --replace --video-layout seq" \
             -sbatch "$X --mem=64G --time=3:00:00 $(dep "$s" "$j" "${S1[$prev,$c]:-}")" 2>&1 | jid)
-      K[$b,$c]=$k
+      K[$b,$c]=$k; seed_out K "$b" "$c" "$k"
     fi
     echo "batch $B cam$c: prepare ${P[$b,$c]:-} gapfill ${G[$b,$c]:-} stage2 ${S2[$b,$c]:-} match $m stage1 $s" \
          "boundary(batch $prev) $j carry $k"
