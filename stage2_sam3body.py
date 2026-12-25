@@ -47,6 +47,10 @@ from utils.model_factory import build_sam3d_body_from_config
 from utils.zip_utils import make_extract_root, resolve_archive_dir, zip_and_remove_dir
 
 PROGRESS_EVERY = 600  # frames between progress lines (one cosilab segment)
+# Partial runs with a --part-label save their results so far every CHECKPOINT_EVERY frames, and a rerun of the same
+# piece resumes from there (DAIC jobs die when the share drops out). Must be a multiple of the batch size to resume on
+# the same batch boundaries (not required for correctness: frames are processed independently).
+CHECKPOINT_EVERY = int(os.environ.get("SB4D_STAGE2_CKPT_EVERY", "600"))
 FISHEYE_KEYS = ("R_v", "f_v", "focal_length_virtual", "kp2d", "kp_conf", "rot_residual")
 
 def ignored_tracking_ids(frame_idx: int, segment_id_mappings) -> set:
@@ -488,8 +492,43 @@ def main() -> None:
     all_output_ids: set = set()
     batch_size = int(args.batch_size)
 
+    # Checkpoint: a partial run with a label resumes from its last checkpoint if one exists for the same frames
+    ckpt_path, resume_from = None, 0
+    if is_partial and args.part_label and not args.out:
+        ckpt_path = os.path.join(output_dir, "raw_mhr_parts", f"ckpt_part_{args.part_label}.pt")
+        ckpt_key = {"frame_start": fs_idx, "frame_end": fe_idx, "n_valid": n_valid,
+                    "first": os.path.basename(valid_images[0]) if n_valid else None,
+                    "last": os.path.basename(valid_images[-1]) if n_valid else None,
+                    "fisheye": runner is not None}
+        if os.path.exists(ckpt_path):
+            try:
+                ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            except Exception as e:   # e.g. a write cut off by the job's death: start over
+                print(f"[WARN] checkpoint {ckpt_path} unreadable ({e}); starting from the first frame")
+                ck = None
+            if ck is not None and ck.get("key") != ckpt_key:
+                print(f"[WARN] checkpoint {ckpt_path} is for other frames ({ck.get('key')}); starting from the first frame")
+                ck = None
+            if ck is not None:
+                valid_frames = ck["valid_frames"]
+                all_mask_ids, all_output_ids = set(ck["all_mask_ids"]), set(ck["all_output_ids"])
+                if runner is not None:
+                    runner.convention = ck.get("convention", runner.convention)
+                    runner.residuals = list(ck.get("residuals", []))
+                resume_from = len(valid_frames)
+                print(f"[INFO] Resuming from checkpoint: {resume_from}/{n_valid} frames done before")
+
+    def save_checkpoint():
+        os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+        tmp = ckpt_path + ".tmp"
+        torch.save({"key": ckpt_key, "valid_frames": valid_frames, "all_mask_ids": sorted(all_mask_ids),
+                    "all_output_ids": sorted(all_output_ids),
+                    "convention": getattr(runner, "convention", None) if runner is not None else None,
+                    "residuals": list(runner.residuals) if runner is not None else []}, tmp)
+        os.replace(tmp, ckpt_path)   # atomic: a death while writing leaves the previous checkpoint
+
     t_loop = time.time()
-    for start in range(0, n_valid, batch_size):
+    for start in range(resume_from, n_valid, batch_size):
         end = min(n_valid, start + batch_size)
         batch_images = valid_images[start:end]
         batch_masks = valid_masks[start:end]
@@ -516,8 +555,9 @@ def main() -> None:
             print(f"[DEBUG] First batch mask IDs: {sorted(batch_mask_ids)}")
         if end // PROGRESS_EVERY > start // PROGRESS_EVERY or end == n_valid:
             elapsed = time.time() - t_loop
-            eta = elapsed / end * (n_valid - end)
-            print(f"[INFO] {end}/{n_valid} frames, {elapsed / 60:.0f} min, {end / elapsed:.2f} frames/s, "
+            done_here = end - resume_from
+            eta = elapsed / done_here * (n_valid - end)
+            print(f"[INFO] {end}/{n_valid} frames, {elapsed / 60:.0f} min, {done_here / elapsed:.2f} frames/s, "
                   f"~{eta / 60:.0f} min left")
 
         num_empty = 0
@@ -607,6 +647,10 @@ def main() -> None:
             })
             all_output_ids.update(obj_ids)
 
+        if ckpt_path and end < n_valid and end // CHECKPOINT_EVERY > start // CHECKPOINT_EVERY:
+            save_checkpoint()
+            print(f"[INFO] checkpoint: {end}/{n_valid} frames", flush=True)
+
     if runner is not None and runner.residuals:
         r = np.asarray(runner.residuals)
         print(f"[INFO] Virtual->real rotation: {len(r)} crops, keypoint residual max {r.max() * 1e3:.3f} mm, "
@@ -657,6 +701,8 @@ def main() -> None:
         }
         save_raw_mhr(part_path, payload)
         print(f"[INFO] Saved partial raw params to: {part_path}")
+        if ckpt_path and os.path.exists(ckpt_path):
+            os.remove(ckpt_path)
 
         # Auto-merge when all expected parts are present
         if all_parts_ready(output_dir, n_parts_expected):

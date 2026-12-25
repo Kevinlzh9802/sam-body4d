@@ -139,11 +139,20 @@ seq_extrinsics() {
 # MV_ROOT: lib/cluster.sh
 VOH_SIDE_TIMESTAMPS=/tudelft.net/staff-umbrella/neon/experiments/Video-OnlineHMR/cosilab_side_timestamps
 
+# The user's DAIC account (daic-eemcs-insy-prb or -reit) with the higher fair-share now; -reit if sshare fails
+best_daic_account() {
+  local best
+  best=$(sshare -h -P -U -A daic-eemcs-insy-prb,daic-eemcs-insy-reit -o account,fairshare 2>/dev/null \
+           | sort -t'|' -k2 -g | tail -1 | cut -d'|' -f1 | xargs)
+  echo "${best:-daic-eemcs-insy-reit}"
+}
+
 load_mv_dirs() {
   [ "$DATASET" = cosilab ] || die "The multi-view pipeline is for cosilab"
   [ "$CLUSTER" = daic ] || die "The multi-view pipeline runs on DAIC (it reads the cosilab project and $MV_ROOT)"
-  # Its jobs are billed to daic-eemcs-insy-reit (user, 2026-11-25: fair-share on -prb ran low); SB4D_ACCOUNT overrides
-  export SB4D_ACCOUNT="${SB4D_ACCOUNT:-daic-eemcs-insy-reit}"
+  # The user has two DAIC accounts (-prb, -reit): its jobs go to the one with the higher fair-share at submission
+  # (sooner start; the other recovers meanwhile). SB4D_ACCOUNT=<account> fixes one.
+  export SB4D_ACCOUNT="${SB4D_ACCOUNT:-$(best_daic_account)}"
   FISHEYE_RAW_DIR=$MV_ROOT/${SB4D_FISHEYE_RAW_NAME:-mhr_raw_fisheye}
   MVFIT_DIR=$MV_ROOT/mvfit
   MV_VIDEO_DIR=$MV_ROOT/video_segs_10s

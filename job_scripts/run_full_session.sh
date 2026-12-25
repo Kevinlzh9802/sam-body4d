@@ -161,7 +161,7 @@ for b in $BATCHES; do
     # (always: a piece resubmitted by hand may be in no list here)
     gate=""
     if true; then
-      gcmd=(sbatch --account="${SB4D_ACCOUNT:-daic-eemcs-insy-prb}" --partition=all --cpus-per-task=1 --mem=1G
+      gcmd=(sbatch --account="${SB4D_ACCOUNT:-daic-eemcs-insy-reit}" --partition=all --cpus-per-task=1 --mem=1G
             --time=25:00:00 --job-name=sb4d_gate_cosilab
             --output="$BF/code/logs/slurm_%j.out" --error="$BF/code/logs/slurm_%j.err"
             $(AFTER= DEP_ANY="${own[*]}" dep) job_scripts/wait_files.sh 24 "${files[@]}")
