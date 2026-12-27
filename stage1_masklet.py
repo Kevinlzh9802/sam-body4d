@@ -156,15 +156,22 @@ def save_masklets(
     first_frame: Optional[Dict[int, int]] = None,
 ):
     """Run SAM-3 propagation and save masks/images with global frame numbering."""
-    print("[INFO] Running SAM-3 propagation and saving masks...")
     video_segments = {}
+    if not out_obj_ids:
+        # nobody prompted at frame 0 (e.g. everyone in the clip prompted later: the gap-fill tracks them from their
+        # prompt): SAM-3 refuses to propagate with no object, so the clip's frames get empty masks
+        n = min(max_frame_num_to_track, inference_state["num_frames"] - 1) + 1
+        print(f"[INFO] No object at frame 0: {n} frames saved with empty masks (no propagation)")
+        video_segments = {i: {} for i in range(n)}
+    else:
+        print("[INFO] Running SAM-3 propagation and saving masks...")
     for (
         frame_idx, obj_ids, _low_res_masks, video_res_masks, _obj_scores, _iou_scores,
-    ) in predictor.propagate_in_video(
+    ) in (predictor.propagate_in_video(
         inference_state, start_frame_idx=0,
         max_frame_num_to_track=max_frame_num_to_track,
         reverse=False, propagate_preflight=True,
-    ):
+    ) if out_obj_ids else []):
         video_segments[int(frame_idx)] = {
             oid: (video_res_masks[i] > 0.0).cpu().numpy()   # bool: float32 was ~17 GB a clip with 14 people
             for i, oid in enumerate(obj_ids)
