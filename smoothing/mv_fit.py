@@ -144,6 +144,8 @@ class CamTrack:
     box_size: Optional[np.ndarray] = None  # (n,) px, for the keypoint residual units
     src: Optional[np.ndarray] = None       # (n,) mask source (stage3_mvfit run['sources']): 0 = own batch, else a
                                            # neighbouring batch fitted as context
+    fw: Optional[np.ndarray] = None        # (n,) per-frame weight of this view, e.g. low on frames the mask
+                                           # consistency check flagged (stage3_mvfit --flags-dir); 1 if None
 
     def usable(self, min_kp: int = 3) -> np.ndarray:
         return (self.kp_conf[:, BODY_KPS] >= TRI_CONF).sum(1) >= min_kp
@@ -156,6 +158,21 @@ class FitConfig:
     window: int = 256           # frames per chunk (memory only: gradients of all chunks are summed)
     n_verts: int = 1000         # sampled vertices for the silhouette terms
     gmof_sigma: float = 0.15    # box-size units
+    # View weighting (all off by default; see view_frame_weights and fit_person):
+    #   size     each view's keypoint and silhouette terms x min(1, box_size / size_ref) ** size_power (floor
+    #            size_min_w): residuals are in box units, so without it a far, tiny view counts as much as a near one
+    #   outliers at iteration outlier_at x iters, frames where a view's median keypoint residual (box units, running
+    #            median over outlier_window frames) exceeds outlier_thr while >= outlier_min_views other views see
+    #            the person, and exceeds outlier_ratio x the others' median there, get weight 0 for the rest of the
+    #            fit (a swapped or wrong mask that the others contradict); at most all but outlier_min_views views
+    size_ref: float = 0.0       # px; 0 = off
+    size_power: float = 1.0
+    size_min_w: float = 0.05
+    outlier_thr: float = 0.0    # box units; 0 = off
+    outlier_window: int = 31
+    outlier_at: float = 0.5
+    outlier_min_views: int = 2
+    outlier_ratio: float = 2.0  # ... and exceeds outlier_ratio x the median residual of the other views on that frame
     hand_weight: float = 0.2    # keypoint weight of the hand keypoints vs the body ones
     w_kp: float = 20.0
     w_sil: float = 0.3
@@ -537,7 +554,8 @@ class _TrackTensors:
         self.kp2d = t(tr.kp2d)
         jw = np.full(70, cfg.hand_weight, np.float32)
         jw[BODY_KPS] = 1.0
-        self.kw = t(tr.kp_conf * jw[None]) * tr.weight
+        self.sw = t(view_frame_weights(tr, cfg))      # (n,) per-frame weight of this view (keypoints and silhouette)
+        self.kw = t(tr.kp_conf * jw[None]) * self.sw[:, None] * tr.weight   # tr.weight (--view-weight): keypoints only
         self.size = t(tr.box_size)
         self.has_mask = torch.as_tensor(tr.has_mask, device=device)
         self.roi = torch.as_tensor(tr.roi, device=device)
@@ -549,6 +567,14 @@ class _TrackTensors:
     def project(self, X: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         Xc = X @ self.R.T + self.t
         return fisheye.project_torch(Xc, self.K, self.D), Xc[..., 2]
+
+
+def view_frame_weights(tr: CamTrack, cfg: FitConfig) -> np.ndarray:
+    """(n,) weight of each frame of one view: tr.fw (flags) x the size weight (cfg.size_ref; 1 when off)."""
+    w = np.ones(len(tr.frames), np.float32) if tr.fw is None else np.asarray(tr.fw, np.float32).copy()
+    if cfg.size_ref > 0 and tr.box_size is not None:
+        w *= np.maximum(np.minimum(1.0, tr.box_size / cfg.size_ref) ** cfg.size_power, cfg.size_min_w)
+    return w
 
 
 def sample_roi(roi: torch.Tensor, box: torch.Tensor, px: torch.Tensor) -> torch.Tensor:
@@ -577,17 +603,81 @@ def view_losses(tt: _TrackTensors, kp_w: torch.Tensor, v_w: torch.Tensor, f_idx:
         inside = torch.maximum(sample_roi(tt.roi[ti], tt.roi_box[ti], vpx),
                                sample_roi(tt.roi_other[ti], tt.roi_box[ti], vpx))
         n_front = front.sum(1).clamp(min=1)
-        out['sil'] = (1 - (inside * front).sum(1) / n_front).sum()
+        sw = tt.sw[ti]
+        out['sil'] = (sw * (1 - (inside * front).sum(1) / n_front)).sum()
         size = tt.size[ti, None]
         far = torch.where(front[..., None] > 0, vpx, torch.full_like(vpx, 1e6))
         # exact distances: the default matmul form is imprecise in float32 (and not reproducible on the GPU)
         d = torch.cdist(tt.mask_pts[ti], far, compute_mode='donot_use_mm_for_euclid_dist').amin(-1) / size  # (n, P)
-        out['fill'] = d.clamp(max=cfg.fill_cap).mean(-1).sum()
+        out['fill'] = (sw * d.clamp(max=cfg.fill_cap).mean(-1)).sum()
         cen = (vpx * front[..., None]).sum(1) / n_front[:, None]
         big = torch.where(front[..., None] > 0, vpx, torch.full_like(vpx, -1e6)).amax(1)
         small = torch.where(front[..., None] > 0, vpx, torch.full_like(vpx, 1e6)).amin(1)
-        out['cov'] = (((cen - tt.m_center[ti]) / size).pow(2).sum(-1)
-                      + ((big - small - tt.m_ext[ti]) / size).pow(2).sum(-1)).sum()
+        out['cov'] = (sw * (((cen - tt.m_center[ti]) / size).pow(2).sum(-1)
+                            + ((big - small - tt.m_ext[ti]) / size).pow(2).sum(-1))).sum()
+    return out
+
+
+@torch.no_grad()
+def drop_outlier_views(head_pose, body: Body, tts: List[_TrackTensors], cfg: FitConfig) -> Dict[str, int]:
+    """
+    Per view: median keypoint residual (box units) of each frame vs the current body, running median over
+    cfg.outlier_window frames; frames above cfg.outlier_thr where >= cfg.outlier_min_views other views have usable
+    keypoints get weight 0 (keypoint and silhouette terms). Returns {camera: frames dropped} (cameras with any).
+    """
+    T = len(body.frames)
+    kp = torch.cat([body.world(mhr_body(head_pose, body.params(a, min(T, a + 512)))[0], a, min(T, a + 512))
+                    for a in range(0, T, 512)])                                   # (T, 70, 3)
+    body_kps = torch.as_tensor(BODY_KPS, device=kp.device)
+    usable = []
+    for tt in tts:
+        u = torch.zeros(T, dtype=torch.bool, device=kp.device)
+        ok = (torch.as_tensor(tt.tr.kp_conf[:, BODY_KPS], device=kp.device) >= TRI_CONF).sum(1) >= 3
+        u[tt.rows[ok & (tt.sw > 0)]] = True
+        usable.append(u)
+    n_usable = torch.stack(usable).sum(0)                                         # (T,)
+    h = cfg.outlier_window // 2
+    smooth_all = []
+    for tt, u in zip(tts, usable):
+        px, z = tt.project(kp[tt.rows][:, body_kps])
+        res = ((px - tt.kp2d[:, body_kps]) / tt.size[:, None, None]).norm(dim=-1)   # (n, K)
+        conf = torch.as_tensor(tt.tr.kp_conf[:, BODY_KPS], device=kp.device) >= TRI_CONF
+        res = torch.where(conf & (z > 0.05), res, torch.full_like(res, float('nan')))
+        r_med = torch.nanmedian(res, dim=1).values.cpu().numpy()                 # (n,) nan: no usable keypoint
+        rows = tt.rows.cpu().numpy()
+        smooth = np.full(len(r_med), np.nan)
+        for i in range(len(r_med)):                                               # running median within runs
+            j = np.arange(max(0, i - h), min(len(r_med), i + h + 1))
+            j = j[np.abs(rows[j] - rows[i]) <= h]
+            v = r_med[j][~np.isnan(r_med[j])]
+            if len(v):
+                smooth[i] = np.median(v)
+        full = np.full(T, np.nan)
+        full[rows] = np.where(u[tt.rows].cpu().numpy(), smooth, np.nan)
+        smooth_all.append(full)
+    S = np.stack(smooth_all)                                                      # (views, T), nan: not usable
+    bad_all = np.zeros_like(S, dtype=bool)
+    for t in np.nonzero((~np.isnan(S)).sum(0) >= cfg.outlier_min_views + 1)[0]:
+        v = np.nonzero(~np.isnan(S[:, t]))[0]
+        order = v[np.argsort(-S[v, t])]                                           # worst first
+        keep = len(v)
+        for i in order:
+            if keep <= cfg.outlier_min_views:
+                break
+            rest = np.median(S[[j for j in v if j != i], t])
+            if S[i, t] > cfg.outlier_thr and S[i, t] > cfg.outlier_ratio * rest:
+                bad_all[i, t] = True
+                keep -= 1
+            else:
+                break
+    out = {}
+    for tt, bad_t in zip(tts, bad_all):
+        bad = bad_t[tt.rows.cpu().numpy()]
+        if bad.any():
+            b = torch.as_tensor(bad, device=kp.device)
+            tt.sw = torch.where(b, torch.zeros_like(tt.sw), tt.sw)
+            tt.kw = torch.where(b[:, None], torch.zeros_like(tt.kw), tt.kw)
+            out[tt.tr.cam.name] = int(bad.sum())
     return out
 
 
@@ -610,8 +700,11 @@ def fit_person(head_pose, tracks: List[CamTrack], body: Body, cfg: FitConfig, de
     depth0 = (pelvis0 - C_best).norm(dim=-1)
 
     # normalisers over the whole sequence, so that summed chunk losses equal the full loss
-    kw_total = sum(tt.kw.sum() for tt in tts).clamp(min=1)
-    sil_total = max(sum(int(tt.has_mask.sum()) for tt in tts), 1)
+    def totals():
+        kw_t = sum(tt.kw.sum() for tt in tts).clamp(min=1)
+        sil_t = max(float(sum((tt.sw * tt.has_mask.float()).sum() for tt in tts)), 1.0)
+        return kw_t, sil_t
+    kw_total, sil_total = totals()
     single_total = max(int(single.sum()), 1)
     run_list = runs(frames)
     n_accel = max(sum(max(e - s - 2, 0) for s, e in run_list), 1)
@@ -650,8 +743,17 @@ def fit_person(head_pose, tracks: List[CamTrack], body: Body, cfg: FitConfig, de
     body_kps = torch.as_tensor(BODY_KPS, device=device)
 
     hist = []
+    outliers: Dict[str, int] = {}
+    k_out = int(cfg.outlier_at * cfg.iters) if cfg.outlier_thr > 0 and len(tts) >= cfg.outlier_min_views + 1 else -1
     with torch.enable_grad():
         for it in range(cfg.iters):
+            if it == k_out:
+                fb = Body(frames, g6d.detach(), trans.detach(), pose.detach(), body.hand, body.face, shape.detach(),
+                          scale.detach(), log_s.detach())
+                outliers = drop_outlier_views(head_pose, fb, tts, cfg)
+                kw_total, sil_total = totals()
+                if outliers:
+                    log(f'    iter {it + 1:4d}: outlier frames dropped per camera: {outliers}')
             opt.zero_grad(set_to_none=True)
             parts = {}
             for k_chunk, (cs, ce, a, b) in enumerate(chunks):
@@ -705,6 +807,8 @@ def fit_person(head_pose, tracks: List[CamTrack], body: Body, cfg: FitConfig, de
     out = Body(frames, g6d.detach(), trans.detach(), pose.detach(), body.hand, body.face, shape.detach(),
                scale.detach(), log_s.detach(), body.best_cam, body.n_views, dict(body.stats))
     out.stats['size_factor'] = float(torch.exp(log_s.detach()))
+    if k_out >= 0:
+        out.stats['outlier_frames'] = outliers
     if cfg.smooth_post:
         out = smooth_body(out, cfg, head_pose)
     out.stats['loss_first'] = hist[0][1] if hist else {}

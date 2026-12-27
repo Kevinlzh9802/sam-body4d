@@ -152,17 +152,22 @@ for bn in "${BATCH_NUMS[@]}"; do
   for c in $SESSION_CAMS; do
     cam=$(printf '%02d' "$((10#$c))")
     seq="cam${cam}_batch$(printf %02d "$bn")"
-    raw="$FISHEYE_RAW_DIR/$seq/raw_mhr.pt"
-    if [ ! -f "$raw" ]; then
+    # SB4D_FISHEYE_RAW_EXTRA: more Stage 2 folders (a:b, under MV_ROOT), for cameras without Stage 2 in FISHEYE_RAW_DIR
+    rawdir=""
+    for d in "$FISHEYE_RAW_DIR" ${SB4D_FISHEYE_RAW_EXTRA//:/ }; do
+      [ -f "$d/$seq/raw_mhr.pt" ] && { rawdir=$d; break; }
+    done
+    if [ -z "$rawdir" ]; then
       echo "[INFO] $seq: no Stage 2 -fisheye output, left out"
       continue
     fi
+    [ "$rawdir" = "$FISHEYE_RAW_DIR" ] || echo "[INFO] $seq: Stage 2 from $rawdir"
     check="$(seq_stage1_dir "$seq")/id_check.json"
     if [ -f "$check" ] && grep -q '"accepted": false' "$check"; then
       echo "[WARN] $seq: rejected by the masklet ID check ($check), left out" >&2
       continue
     fi
-    inputs+=("$(host_to_container "$FISHEYE_RAW_DIR/$seq")")
+    inputs+=("$(host_to_container "$rawdir/$seq")")
     # -context N: the neighbouring batches' Stage 2 of this camera, where it exists (checked here, in the job)
     if [ -n "${CONTEXT:-}" ]; then
       for nb in $((bn - 1)) $((bn + 1)); do

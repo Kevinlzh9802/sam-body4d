@@ -41,7 +41,7 @@ import json
 import os
 import sys
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -160,6 +160,50 @@ def load_camera_run(path: str, args, frame_range, context=()) -> Dict[str, objec
     return {'seq': seq, 'cam': cam, 'batch': batch, 'session': session, 'meta': meta, 'tracks': tracks,
             'frame_offset': off, 'sources': sources,
             'stage1': sources[0][0]}
+
+
+FLAG_PAD = 30   # frames around a jump / before a takeover that get the flag weight too
+
+
+def flag_frames(flags: dict, pid: int) -> List[Tuple[int, int]]:
+    """Batch frame ranges [a, b) of one person that scripts/consistency_check.py flags in one camera:
+    boundary (mask on the last frame of clip k far from the first of k+1: either side can be wrong) -> 2 s around the
+    clip start; jump -> FLAG_PAD frames around it; takeover (mask collapses while a neighbour grows) -> from FLAG_PAD
+    frames before it to the end of its clip."""
+    out = []
+    for kind in ('boundary', 'jump', 'takeover'):
+        for e in flags.get(kind, []):
+            if int(e.get('id', 0)) != pid:
+                continue
+            f0 = (int(e['seg'].rsplit('seg', 1)[1]) - 1) * 600   # clip start (batch frames)
+            if kind == 'boundary':
+                out.append((f0 - 120, f0 + 120))
+            elif kind == 'jump':
+                out.append((int(e['frame']) - FLAG_PAD, int(e['frame']) + FLAG_PAD))
+            else:
+                out.append((int(e['frame']) - FLAG_PAD, f0 + 600))
+    return out
+
+
+def apply_flags(run: Dict[str, object], flags_dir: str, weight: float) -> None:
+    """tr.fw of each person of a camera: `weight` on the frames its consistency check flags, else 1."""
+    path = next((p for p in (os.path.join(flags_dir, run['seq'] + '.json'), os.path.join(flags_dir, run['seq']))
+                 if os.path.exists(p)), None)
+    if path is None:
+        log(f"[WARN] --flags-dir: no consistency check for {run['seq']}; its frames keep weight 1")
+        return
+    with open(path) as fh:
+        flags = json.load(fh)
+    n_flagged = 0
+    for pid, tr in run['tracks'].items():
+        fw = np.ones(len(tr.frames), np.float32)
+        own = (tr.src == 0) if tr.src is not None else np.ones(len(tr.frames), bool)   # context frames: other batch
+        for a, b in flag_frames(flags, pid):
+            fw[own & (tr.frames >= a) & (tr.frames < b)] = weight
+        if (fw < 1).any():
+            tr.fw = fw
+            n_flagged += int((fw < 1).sum())
+    log(f"[INFO] {run['seq']}: {n_flagged} person-frames flagged by {os.path.basename(path)} -> weight {weight}")
 
 
 def load_mask_rois(run: Dict[str, object]) -> None:
@@ -343,6 +387,10 @@ def main() -> None:
                          'From the world-time CSVs; frames of that camera are shifted onto the common numbering')
     ap.add_argument('--view-weight', nargs='*', default=[], help='keypoint/silhouette weight per camera: cam12=0.5')
     ap.add_argument('--holdout', nargs='*', default=[], help='cameras evaluated but not fitted (leave-one-out)')
+    ap.add_argument('--flags-dir', default=None,
+                    help='folder of scripts/consistency_check.py outputs named <seq> or <seq>.json (e.g. '
+                         'cam13_batch01.json): frames it flags for a person in a camera get --flag-weight there')
+    ap.add_argument('--flag-weight', type=float, default=0.2)
     ap.add_argument('--exclude', nargs='*', default=[], help='person/camera pairs left out: cam12_batch01:14')
     ap.add_argument('--people', type=int, nargs='*', default=None, help='only these person IDs')
     ap.add_argument('--part', default=None, metavar='K/N',
@@ -416,6 +464,8 @@ def main() -> None:
         if args.merge:  # no fitting: only the people and their cameras are needed
             continue
         load_mask_rois(r)
+        if args.flags_dir:
+            apply_flags(r, args.flags_dir, args.flag_weight)
         log(f"[INFO] {r['seq']}: {len(r['tracks'])} people, Stage 1 {r['stage1']}"
             f"{' (held out)' if r['cam'].name in args.holdout else ''}")
     clip = f'_f{args.start}-{hi}' if args.num_frames else ''
@@ -513,7 +563,16 @@ def checkpoint_key(args, cfg) -> str:
     a = {k: getattr(args, k) for k in ('inputs', 'start', 'num_frames', 'extrinsics', 'view_weight', 'holdout', 'exclude',
                                        'min_frames', 'config', 'context_before', 'context_after', 'context_frames')}
     a['inputs'] = [os.path.abspath(raw_path(p)) for p in args.inputs]
-    return json.dumps({'args': a, 'cfg': vars(cfg)}, sort_keys=True, default=str)
+    # options added later enter the key only when used, so fits made before they existed keep their key
+    if getattr(args, 'flags_dir', None):
+        a['flags_dir'], a['flag_weight'] = os.path.abspath(args.flags_dir), args.flag_weight
+    default = vars(FitConfig())
+    c = {k: v for k, v in vars(cfg).items() if k not in LATER_CFG_KEYS or v != default[k]}
+    return json.dumps({'args': a, 'cfg': c}, sort_keys=True, default=str)
+
+
+LATER_CFG_KEYS = ('size_ref', 'size_power', 'size_min_w', 'outlier_thr', 'outlier_window', 'outlier_at', 'outlier_ratio',
+                  'outlier_min_views')
 
 
 CONTEXT_KEYS = ('context_before', 'context_after')
