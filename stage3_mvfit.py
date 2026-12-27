@@ -476,9 +476,10 @@ def main() -> None:
     fit_pids = pids if part is None else pids[part[0]::part[1]]
     if part is not None:
         log(f'[INFO] part {part[0]}/{part[1]}: fitting {len(fit_pids)} of {len(pids)} people: {fit_pids}')
+    keys = parts_keys_with_other_context(parts_dir, fit_pids, key)
     for pid in fit_pids:
         t0 = time.time()
-        ck = load_checkpoint(parts_dir, pid, key, device)
+        ck = load_checkpoint(parts_dir, pid, keys[pid], device)
         if ck is not None:
             fitted[pid], summary['people'][str(pid)] = ck
             log(f'[INFO] person {pid}: fitted before (checkpoint {parts_dir}/{pid}.pt), skipped')
@@ -548,8 +549,8 @@ def parts_keys_with_other_context(parts_dir: str, pids, key: str) -> dict:
                  tuple(os.path.basename(x) for x in a['context_after']))
             ctxs.setdefault(c, []).append(p)
     for (before, after), ps in ctxs.items():
-        log(f"[WARN] --merge: {len(ps)} people fitted with other context cameras than available now (before "
-            f"{list(before)}, after {list(after)}): merged as fitted")
+        log(f"[WARN] {len(ps)} people fitted before with other context cameras than available now (before "
+            f"{list(before)}, after {list(after)}): used as fitted")
     return out
 
 
