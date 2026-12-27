@@ -515,6 +515,44 @@ def checkpoint_key(args, cfg) -> str:
     return json.dumps({'args': a, 'cfg': vars(cfg)}, sort_keys=True, default=str)
 
 
+CONTEXT_KEYS = ('context_before', 'context_after')
+
+
+def _key_without_context(key: Optional[str]) -> Optional[str]:
+    if key is None:
+        return None
+    d = json.loads(key)
+    d['args'] = {k: v for k, v in d['args'].items() if k not in CONTEXT_KEYS}
+    return json.dumps(d, sort_keys=True, default=str)
+
+
+def parts_keys_with_other_context(parts_dir: str, pids, key: str) -> dict:
+    """
+    Per person, the key to load its part with. The neighbouring batches' cameras given as context (--context-before/
+    -after) are those whose Stage 2 existed when a job started: parts that started before a neighbour's Stage 2 was
+    complete have fewer context cameras than parts started later, or than the merge. Each person is fitted on its own,
+    so a part is accepted when its key differs from the merge's only in those camera lists (the context frames are the
+    same, from fewer views).
+    """
+    base, out, ctxs = _key_without_context(key), {}, {}
+    for p in pids:
+        path = os.path.join(parts_dir, f'{p}.pt')
+        out[p] = key
+        if not os.path.exists(path):
+            continue
+        k = torch.load(path, weights_only=False).get('key')
+        if k is not None and k != key and _key_without_context(k) == base:
+            out[p] = k
+            a = json.loads(k)['args']
+            c = (tuple(os.path.basename(x) for x in a['context_before']),
+                 tuple(os.path.basename(x) for x in a['context_after']))
+            ctxs.setdefault(c, []).append(p)
+    for (before, after), ps in ctxs.items():
+        log(f"[WARN] --merge: {len(ps)} people fitted with other context cameras than available now (before "
+            f"{list(before)}, after {list(after)}): merged as fitted")
+    return out
+
+
 def save_checkpoint(parts_dir: str, pid: int, key: str, body: mv_fit.Body, entry: dict) -> None:
     path = os.path.join(parts_dir, f'{pid}.pt')
     torch.save({'key': key, 'state': body_state(body), 'summary': entry}, path + '.tmp')
@@ -551,7 +589,8 @@ def merge_and_export(args, out_dir, parts_dir, pids, tracks, runs_, head_pose, f
     cfg.smooth_start = not args.no_smooth_start
     cfg.smooth_groups = not args.no_smooth_groups
     key = checkpoint_key(args, cfg)
-    loaded = {p: load_checkpoint(parts_dir, p, key, device) for p in pids}
+    keys = parts_keys_with_other_context(parts_dir, pids, key)
+    loaded = {p: load_checkpoint(parts_dir, p, keys[p], device) for p in pids}
     missing = [p for p, v in loaded.items() if v is None]
     if missing:
         raise SystemExit(f'[ERROR] --merge: no fit with these options for people {missing} in {parts_dir}')

@@ -23,7 +23,7 @@
 #   SESSION      1 or 2 (required)
 #   BATCHES      default "1 2 3 4 5 6 7"
 #   STEPS        default "prepare gapfill stage2 fit match stage1"; leave steps out to resume (dependencies are only
-#                set between steps submitted in the same call)
+#                set between steps submitted in the same call); "merge" (instead of "fit"): only the fit's merge, its parts done
 #   CONTEXT      frames of overlap with each neighbouring batch in the fits and the join (default 120 = 2 s)
 #   PARTS        fit array size (people split over tasks), default 8
 #   ONLY_CAMS    only these cameras for the per-camera steps (resubmitting after a failure)
@@ -174,6 +174,11 @@ for b in $BATCHES; do
     F[$b]=$(bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$FITLIST" -merge -label "$label" \
               -context "$CONTEXT" -sbatch "$X $(dep "$a")" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
     echo "batch $B: fit parts $a merge ${F[$b]}"; seed_out F "$b" "${F[$b]}"
+  elif has merge; then
+    # merge only (the parts are done, e.g. the merge failed): STEPS=merge
+    F[$b]=$(bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$FITLIST" -merge -label "$label" \
+              -context "$CONTEXT" -sbatch "$X $(dep)" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
+    echo "batch $B: merge ${F[$b]}"; seed_out F "$b" "${F[$b]}"
   fi
   for c in $FITCAMS $PROJ; do
     case $c in
