@@ -33,7 +33,8 @@
 #                submitted here: lines "S2 <batch> <cam> <ids...>", "F <batch> <id>", "S1 <batch> <cam> <id>",
 #                "K <batch> <cam> <id>" (Stage 2 pieces, fit merge, Stage 1, carry)
 #   SEED_OUT     file this call appends the same lines to, for its own jobs (to seed a later call)
-#   EXCLUDE_NODES  default gpu03,gpu27 (nodes that failed every job)
+#   EXCLUDE_NODES  default gpu03,gpu09,gpu27 (nodes that failed every job)
+#   NICE         SLURM nice value for all jobs of this call (lower priority), e.g. 2000000
 #   SB4D_DRY_RUN=1 prints the sbatch commands only
 # Session 1 has no measured camera time offsets (only cam05 of session 2: +7 frames); its top cameras are taken as
 # frame-aligned. Its side cameras 12-15 (same numbers as session 2's) go under $BF/mv_s1.
@@ -52,6 +53,8 @@ STAGE2_PIECE=${STAGE2_PIECE:-2000}   # Stage 2 frames per job: no resume, and jo
 PREV_BATCH=${PREV_BATCH:-}           # a batch already done before this call: boundary step for it from the first batch
 JOIN_FIRST=${JOIN_FIRST:-}           # join from this (already fitted) batch instead of the first batch of this call
 X="--exclude=${EXCLUDE_NODES:-gpu03,gpu09,gpu27}"   # gpu09: Stage 2 died there silently twice
+# NICE: lower priority for every job of this call (e.g. 2000000 to let another session's jobs go first)
+[ -z "${NICE:-}" ] || X="$X --nice=$NICE"
 # Side cameras 12-15 have the same numbers in both sessions: session 1 gets its own root (mv_s1), so no folder clashes
 case $SESSION in
   1) FITCAMS="6 8 10"; PROJ="7 9 12 13 14 15"; FITLIST=06,08,10; OFFS=(); MV=$BF/mv_s1 ;;
@@ -162,7 +165,7 @@ for b in $BATCHES; do
     gate=""
     if true; then
       gcmd=(sbatch --account="${SB4D_ACCOUNT:-daic-eemcs-insy-reit}" --partition=all --cpus-per-task=1 --mem=1G
-            --time=25:00:00 --job-name=sb4d_gate_cosilab
+            --time=25:00:00 --job-name=sb4d_gate_cosilab ${NICE:+--nice=$NICE}
             --output="$BF/code/logs/slurm_%j.out" --error="$BF/code/logs/slurm_%j.err"
             $(AFTER= DEP_ANY="${own[*]}" dep) job_scripts/wait_files.sh 24 "${files[@]}")
       if [ "${SB4D_DRY_RUN:-0}" = 1 ]; then echo "[DRY-RUN] ${gcmd[*]}" >&2; else gate=$("${gcmd[@]}" 2>&1 | jid); fi
