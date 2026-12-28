@@ -319,6 +319,11 @@ def run(args) -> None:
         labels, sil, vis = visible_labels(cam, Rt, people)
 
         cap = cv2.VideoCapture(os.path.join(args.video_root, seq, f'{key}.mp4'))
+        n_clip = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
+        if 0 < n_clip <= T:   # the session's last clip is short (make_raw_segments): no frame T in it
+            cap.release()
+            print(f'[WARN] {key}: frame {T} is past the end of the clip ({n_clip} frames), skipped', flush=True)
+            continue
         for _ in range(T + 1):
             ok, fr = cap.read()
             if not ok:
