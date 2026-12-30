@@ -165,10 +165,19 @@ self_submit() {
       # kinit/auks -a) expires loses /tudelft.net and dies within a minute, without a traceback. The ticket is
       # renewable (up to its "renew until"), so the job renews it itself: now, then every SB4D_KRENEW_EVERY s.
       if [ "$every" != 0 ] && command -v kinit >/dev/null 2>&1 && klist -s 2>/dev/null; then
-        timeout 30 kinit -R </dev/null 2>/dev/null || echo "[WARN] kinit -R failed at job start" >&2
-        ( while sleep "$every"; do
-            timeout 30 kinit -R </dev/null 2>/dev/null || echo "[WARN] $(date '+%F %T') kinit -R failed: storage access ends when the ticket expires" >&2
-          done ) </dev/null >/dev/null &
+        # kinit -R fails now and then (seen 2026-12-30, any node): up to 3 tries 20 s apart, the error logged
+        krenew_once() {
+          local t err
+          for t in 1 2 3; do
+            err=$(timeout 30 kinit -R </dev/null 2>&1) && return 0
+            sleep 20
+          done
+          echo "[WARN] $(date '+%F %T') kinit -R failed 3x ($1): ${err:-timeout} [KRB5CCNAME=${KRB5CCNAME:-unset};" \
+               "$(klist 2>&1 | awk '/krbtgt/ {print "expires " $3 " " $4}' | head -1)]" >&2
+          return 1
+        }
+        krenew_once "job start" || true
+        ( while sleep "$every"; do krenew_once "periodic" || true; done ) </dev/null >/dev/null &
         disown   # out of the job table: a bare `wait` (common.sh run_in_container) must not wait for it
       fi
       ticket="$(klist 2>/dev/null | awk '/krbtgt/ { e = $3 " " $4 } /renew until/ { sub(/.*renew until */, ""); r = $0 }
