@@ -56,6 +56,8 @@ SIDE_CAMS = (12, 13, 14, 15)
 SIDE_SESSION = int(os.environ.get('SB4D_SIDE_SESSION', '2'))
 # Top cameras per session; cam05 has no extrinsics (and is a bad camera), so it never takes part.
 SESSION_TOP_CAMS = {1: (6, 7, 8, 9, 10), 2: (1, 2, 3, 4)}
+# top cameras with manual person boxes; the others get projected prompts (scripts/project_prompts.py)
+ANNOTATED_CAMS = {1: (6, 8, 10), 2: (1, 3, 5)}
 REFERENCE_CAM = {1: 6, 2: 1}  # world frame, and the world_time.csv that maps session frames to world time
 
 

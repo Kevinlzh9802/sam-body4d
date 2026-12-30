@@ -39,6 +39,7 @@ import io
 import itertools
 import json
 import os
+import subprocess
 import sys
 import time
 from typing import Dict, List, Optional, Tuple
@@ -162,6 +163,77 @@ def load_camera_run(path: str, args, frame_range, context=()) -> Dict[str, objec
             'stage1': sources[0][0]}
 
 
+# view weighting of the all-camera fit (--view-weighting): the A/B of 2026-12-28 (session 1 batch 1, frames
+# 2280-3119, cam06 / cam08 / cam10 held out) gave the lowest held-out keypoint error with all three on
+VW_SIZE_REF = 200.0
+VW_OUTLIER_THR = 0.15
+
+
+def resolve_view_weighting(args, cfg, session: int, runs_) -> None:
+    """--view-weighting: sets cfg.size_ref, cfg.outlier_thr and args.flags_dir (those not given) when it is on."""
+    extra = sorted({cc.parse_seq(r['seq'])[0] for r in runs_} - set(cc.ANNOTATED_CAMS.get(session, ())))
+    on = args.view_weighting == 'on' or (args.view_weighting == 'auto' and bool(extra))
+    if not on:
+        if args.flags_dir == 'auto':
+            args.flags_dir = os.path.join(args.out_dir, 'flags')
+        return
+    if cfg.size_ref == 0:
+        cfg.size_ref = VW_SIZE_REF
+    if cfg.outlier_thr == 0:
+        cfg.outlier_thr = VW_OUTLIER_THR
+    if not args.flags_dir or args.flags_dir == 'auto':
+        args.flags_dir = os.path.join(args.out_dir, 'flags')
+    log(f'[INFO] view weighting on ({args.view_weighting}; cameras without manual boxes: {extra}): size_ref '
+        f'{cfg.size_ref:g}, outlier_thr {cfg.outlier_thr:g}, flags {args.flags_dir} x {args.flag_weight:g}')
+
+
+def ensure_flags(run: Dict[str, object], flags_dir: str) -> Optional[str]:
+    """<flags_dir>/<seq>.json: scripts/consistency_check.py of the camera's own masks (run['stage1']), made here when
+    missing. Parallel parts of one fit: the first takes a lock and makes it, the others wait (a lock older than 2 h
+    is taken over)."""
+    out = os.path.join(flags_dir, run['seq'] + '.json')
+    if os.path.exists(out):
+        return out
+    os.makedirs(flags_dir, exist_ok=True)
+    lock = out + '.lock'
+    t0 = time.time()
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            if os.path.exists(out):
+                return out
+            try:
+                if time.time() - os.path.getmtime(lock) > 7200:
+                    os.remove(lock)
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.time() - t0 > 3 * 3600:
+                log(f"[WARN] {run['seq']}: waited 3 h for {lock}; no flags")
+                return None
+            time.sleep(30)
+    try:
+        if os.path.exists(out):
+            return out
+        tmp = out + f'.tmp{os.getpid()}'
+        cmd = [sys.executable, os.path.join(REPO_DIR, 'scripts', 'consistency_check.py'),
+               '--seq-dir', run['stage1'], '--out', tmp]
+        log(f"[INFO] {run['seq']}: consistency check of {run['stage1']} -> {out}")
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 or not os.path.exists(tmp):
+            log(f"[WARN] {run['seq']}: consistency check failed ({res.returncode}): {res.stderr[-500:]}")
+            return None
+        os.replace(tmp, out)
+        return out
+    finally:
+        try:
+            os.remove(lock)
+        except FileNotFoundError:
+            pass
+
+
 FLAG_PAD = 30   # frames around a jump / before a takeover that get the flag weight too
 
 
@@ -188,7 +260,7 @@ def flag_frames(flags: dict, pid: int) -> List[Tuple[int, int]]:
 def apply_flags(run: Dict[str, object], flags_dir: str, weight: float) -> None:
     """tr.fw of each person of a camera: `weight` on the frames its consistency check flags, else 1."""
     path = next((p for p in (os.path.join(flags_dir, run['seq'] + '.json'), os.path.join(flags_dir, run['seq']))
-                 if os.path.exists(p)), None)
+                 if os.path.exists(p)), None) or ensure_flags(run, flags_dir)
     if path is None:
         log(f"[WARN] --flags-dir: no consistency check for {run['seq']}; its frames keep weight 1")
         return
@@ -391,6 +463,11 @@ def main() -> None:
                     help='folder of scripts/consistency_check.py outputs named <seq> or <seq>.json (e.g. '
                          'cam13_batch01.json): frames it flags for a person in a camera get --flag-weight there')
     ap.add_argument('--flag-weight', type=float, default=0.2)
+    ap.add_argument('--view-weighting', choices=('auto', 'on', 'off'), default='auto',
+                    help='on: --size-ref %g, --outlier-thr %g and --flags-dir auto (each unless given); auto: on when '
+                         'a camera without manual boxes takes part (the all-camera fit), off for the annotated top '
+                         'cameras alone. --flags-dir auto: scripts/consistency_check.py of each camera\'s masks, run '
+                         'here if missing, kept in <out-dir>/flags' % (VW_SIZE_REF, VW_OUTLIER_THR))
     ap.add_argument('--exclude', nargs='*', default=[], help='person/camera pairs left out: cam12_batch01:14')
     ap.add_argument('--people', type=int, nargs='*', default=None, help='only these person IDs')
     ap.add_argument('--part', default=None, metavar='K/N',
@@ -460,6 +537,7 @@ def main() -> None:
     unknown = set(args.holdout) - set(names)
     if unknown:
         raise SystemExit(f'[ERROR] --holdout cameras not in the inputs: {sorted(unknown)}')
+    resolve_view_weighting(args, cfg, session, runs_)
     for r in runs_:
         if args.merge:  # no fitting: only the people and their cameras are needed
             continue
