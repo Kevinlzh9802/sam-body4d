@@ -109,7 +109,9 @@ else
   # (2026-12-22), ~300 s per person per 600 frames; SB4D_MV_PEOPLE people expected (32 in session 2 batch 2)
   people=${SB4D_MV_PEOPLE:-32}
   per_part=$(( (people + ${PARTS:-1} - 1) / ${PARTS:-1} ))
-  MV_TIME_S=$(( 1800 + per_part * n_frames / 600 * 300 ))
+  # per person and 600 frames: 300 s with 3 cameras, scaled by the 600-frame measurement above (25 + 10.5 min/camera)
+  per_person=$(( 300 * (250 + 105 * n_cams) / 565 ))
+  MV_TIME_S=$(( 1800 + per_part * n_frames / 600 * per_person ))
   t_old=$(( 1500 + 630 * n_cams * n_frames / 600 / ${PARTS:-1} ))
   [ "$MV_TIME_S" -ge "$t_old" ] || MV_TIME_S=$t_old
 fi

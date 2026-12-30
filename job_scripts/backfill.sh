@@ -22,6 +22,7 @@
 #   bash job_scripts/backfill.sh -step backfill -cam 5 -b 1-7     (on the cam05 Stage 1 output)
 #   bash job_scripts/backfill.sh -step prepare -cam 1 -b 2 -out <dir>   (inputs of the full run, run_full_session.sh)
 #   bash job_scripts/backfill.sh -step join -b 1-7 -py "--fit-pattern <mvfit>/s2b{b:02d}_full"   (run_full_session.sh)
+#   bash job_scripts/backfill.sh -step flags -b 1 -py "--stage1-root <dir> --seqs <seq,...> --out-dir <fit>/flags"
 #   -vroot <dir>   backfill: clips folder instead of the default (e.g. video_segs_10s, with -py "--video-layout seq")
 #   -out <dir>     backfill: output folder instead of the default (must be under BF_ROOT), e.g. for a test
 #   -py "<args>"   extra arguments for the Python script, e.g. -py "--clips 11-17 --out-name sam3_output_bbox"
@@ -67,10 +68,10 @@ case "$STEP" in
   prepare)
     [ -n "$CAM_NUM" ] || die "-cam is required"
     CAM=$(printf '%02d' "$((10#$CAM_NUM))"); STAGE=bf_cpu; CONTAINER_GPU=0 ;;
-  join) CAM_NUM=${CAM_NUM:-1}; STAGE=bf_cpu; CONTAINER_GPU=0 ;;
+  join|flags) CAM_NUM=${CAM_NUM:-1}; STAGE=bf_cpu; CONTAINER_GPU=0 ;;
   cam05_stage1) CAM=05; CAM_NUM=5; STAGE=bf_stage1 ;;
   render) CAM_NUM=${CAM_NUM:-1}; STAGE=mv_render; CONTAINER_GPU=0 ;;
-  *) die "-step must be backfill, prepare, join, cam05_segments, cam05_match, cam05_stage1 or render" ;;
+  *) die "-step must be backfill, prepare, join, flags, cam05_segments, cam05_match, cam05_stage1 or render" ;;
 esac
 resolve_seqs "$BF_ROOT"
 case "$STAGE" in
@@ -109,6 +110,9 @@ case "$STEP" in
     # scripts/join_batches.py over batches -b <first>-<last>; -py "--fit-pattern <mvfit>/s2b{b:02d}_full --context N"
     # (writes <fit>/world_joined/, under the multi-view root)
     cmd=(scripts/join_batches.py --batches "$BATCH_SPEC") ;;
+  flags)
+    # scripts/consistency_flags.py: -py "--stage1-root <masks> --seqs <seq,...> --out-dir <fit>/flags" (run_full_session.sh)
+    cmd=(scripts/consistency_flags.py) ;;
   prepare)
     # full-session inputs of an annotated top camera: -out <dir> holds video_frame_annotations_full/, video_segs_10s/
     # and (cam05) images_full/

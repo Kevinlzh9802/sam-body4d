@@ -14,8 +14,16 @@
 #   carry    people on the previous batch's last frame that the batch's first-clip prompts miss, carried forward into it
 #   join     the batches' fits joined: 3D keypoints blended over the CONTEXT frames around each boundary, one floor
 #            frame for the session                                                     -> <fit>/world_joined/
-# The final 3D bodies then come from a fit with all cameras' Stage 2 on these masks (not chained here: run it after
-# checking the masks).
+# The final 3D bodies: every camera's Stage 2 on these masks, then one fit of all cameras (not in the default STEPS):
+#   stage2f  Stage 2 -fisheye of every camera of the session on its final masks ($MV/sam3_output_full)
+#                                                                                       -> $MV/$FINAL_RAW/<seq>
+#   flags    scripts/consistency_check.py of every camera's final masks (CPU)           -> <all-camera fit>/flags
+#   allfit   one fit of all cameras (stage3_mvfit --view-weighting auto: on, as it has cameras without manual boxes:
+#            size weights, outlier test, the flags), -parts ALL_PARTS, then -merge     -> $MV/mvfit/s<S>b<BB>_all
+#   allrender  overlay videos of that fit, every camera (CPU)            -> <fit>/cameras/<seq>/reproj_overlay_*.mp4
+#   alljoin  the batches' all-camera fits joined                                       -> <fit>/world_joined/
+# FRAMES=a-b (one batch): those frames only (the fit -start a, no context; Stage 2 into its own folder
+# ${FINAL_RAW}_f<a>-<b+1>, with an explicit merge), e.g. the 1-minute test before the whole session.
 #
 # Run on the DAIC login node from the code checkout ($BF/code, a copy of the local tree):
 #   SESSION=2 BATCHES="1 2 3 4 5 6 7" bash job_scripts/run_full_session.sh
@@ -35,6 +43,9 @@
 #   SEED_OUT     file this call appends the same lines to, for its own jobs (to seed a later call)
 #   EXCLUDE_NODES  default gpu03,gpu09,gpu27 (nodes that failed every job)
 #   NICE         SLURM nice value for all jobs of this call (lower priority), e.g. 2000000
+#   FRAMES       a-b: the all-camera steps on those frames of one batch only (a test)
+#   FINAL_RAW    Stage 2 folder of the all-camera steps, default mhr_raw_fisheye_final
+#   ALL_PARTS    all-camera fit array size, default 32 (one person per task: ~3x the work per person of the top fit)
 #   SB4D_DRY_RUN=1 prints the sbatch commands only
 # Session 1 has no measured camera time offsets (only cam05 of session 2: +7 frames); its top cameras are taken as
 # frame-aligned. Its side cameras 12-15 (same numbers as session 2's) go under $BF/mv_s1.
@@ -61,6 +72,7 @@ case $SESSION in
   2) FITCAMS="1 3 5"; PROJ="2 4 12 13 14 15"; FITLIST=01,03,05; OFFS=(-- --frame-offset cam05=7); MV=$BF/mv ;;
   *) echo "SESSION must be 1 or 2" >&2; exit 2 ;;
 esac
+ALLCAMS_SESSION="$FITCAMS $PROJ"   # every camera of the session, for the all-camera fit (not filtered by ONLY_CAMS)
 # ONLY_CAMS: only these cameras (e.g. "12 13 14") for the per-camera steps, to resubmit some after a failure
 if [ -n "${ONLY_CAMS:-}" ]; then
   keep() { local o=() c; for c in $1; do [[ " $ONLY_CAMS " == *" $c "* ]] && o+=("$c"); done; echo "${o[*]:-}"; }
@@ -97,7 +109,7 @@ dep() {
 
 # Two passes over the batches, so that a batch's fit can wait for its neighbours' Stage 2 (-context) and a batch's
 # boundary gap-fill for the next batch's Stage 1.
-declare -A P=() G=() S2=() F=() S1=() K=()
+declare -A P=() G=() S2=() F=() S1=() K=() J=() S2F=() FL=() AF=()
 if [ -n "${SEED:-}" ]; then
   # only jobs still queued (a finished job satisfies the wait anyway, and SLURM refuses one it has forgotten)
   live=" $(squeue -u "$USER" -h -o '%i %F' 2>/dev/null | tr '\n' ' ') "
@@ -203,11 +215,13 @@ for b in $BATCHES; do
     fi
     # boundary: the previous batch's last clip gap-filled (and repaired) from this batch's first clip, written back
     # into the previous batch's Stage 1 folder; needs both Stage 1 outputs
+    j=""
     if has boundary && [ -n "$prev" ] && [ "$prev" = $((b - 1)) ]; then
       j=$(env -u SB4D_MV_ROOT bash job_scripts/backfill.sh -step backfill -cam "$c" -b "$prev" -segments 29 -agree 0 \
             -in "$MV/sam3_output_full" -out "$MV/_boundary_work" -vroot "$MV/video_segs_10s" \
             -py "--consistency --replace --video-layout seq" \
             -sbatch "$X --mem=64G --time=3:00:00 $(dep "${S1[$prev,$c]:-}" "${K[$prev,$c]:-}" "$s")" 2>&1 | jid)
+      J[$prev,$c]=$j   # writes into batch $prev's last clips: its final Stage 2 waits for it
     fi
     # carry: people on the previous batch's last frame that this batch's prompts miss (side cameras: people standing
     # in a crowd) carried forward into this batch's first clips, written into this batch's Stage 1 folder
@@ -224,6 +238,90 @@ for b in $BATCHES; do
   done
   prev=$b
 done
+
+# --- final bodies: every camera's Stage 2 on its final masks, one fit of all cameras -------------------------------
+FINAL_RAW=${FINAL_RAW:-mhr_raw_fisheye_final}
+ALL_PARTS=${ALL_PARTS:-32}
+ALLLIST=$(for c in $ALLCAMS_SESSION; do printf '%02d,' "$c"; done); ALLLIST=${ALLLIST%,}
+FA=""; FB=""; RAWF=$FINAL_RAW
+if [ -n "${FRAMES:-}" ]; then
+  [[ "$FRAMES" =~ ^([0-9]+)-([0-9]+)$ ]] || { echo "FRAMES must be a-b" >&2; exit 2; }
+  FA=${BASH_REMATCH[1]}; FB=${BASH_REMATCH[2]}
+  [ "$(wc -w <<< "$BATCHES")" = 1 ] || { echo "FRAMES needs a single batch in BATCHES" >&2; exit 2; }
+  RAWF=${FINAL_RAW}_f$FA-$((FB + 1))
+fi
+for b in $BATCHES; do
+  B=$(printf '%02d' "$b")
+  alabel="s${SESSION}b${B}_all${FA:+_f$FA-$((FB + 1))}"
+  if has stage2f; then
+    for c in $FITCAMS $PROJ; do
+      ids=()
+      if [ -n "$FA" ]; then   # the test frames + 30 on each side (cam05's frame offset), then an explicit merge
+        lo=$(( FA > 30 ? FA - 30 : 0 )); hi=$(( FB + 31 ))
+      else
+        lo=0; hi=18000
+      fi
+      for (( s0 = lo; s0 < hi; s0 += STAGE2_PIECE )); do
+        s1=$(( s0 + STAGE2_PIECE < hi ? s0 + STAGE2_PIECE : hi ))
+        ids+=("$(SB4D_STAGE1_DIR=$MV/sam3_output_full SB4D_FISHEYE_RAW_NAME=$RAWF \
+                  bash job_scripts/stage2_sam3body.sh -fisheye -cam "$c" -b "$b" -part "r$s0-$s1" -batch_size 8 \
+                  -sbatch "$X --time=20:00:00 $(dep "${S1[$b,$c]:-}" "${K[$b,$c]:-}" "${J[$b,$c]:-}")" 2>&1 | jid)")
+      done
+      if [ -n "$FA" ]; then
+        ids+=("$(SB4D_STAGE1_DIR=$MV/sam3_output_full SB4D_FISHEYE_RAW_NAME=$RAWF \
+                  bash job_scripts/stage2_sam3body.sh -fisheye -cam "$c" -b "$b" -part merge \
+                  -sbatch "$X $(dep "${ids[@]}")" 2>&1 | jid)")
+      fi
+      S2F[$b,$c]="${ids[*]}"
+      echo "batch $B cam$c: final Stage 2 ${ids[*]} -> $MV/$RAWF"
+    done
+  fi
+  if has flags; then
+    seqs=$(for c in $ALLCAMS_SESSION; do printf 'cam%02d_batch%s,' "$c" "$B"; done)
+    md=(); for c in $ALLCAMS_SESSION; do md+=(${S1[$b,$c]:-} ${K[$b,$c]:-} ${J[$b,$c]:-}); done
+    FL[$b]=$(env -u SB4D_MV_ROOT bash job_scripts/backfill.sh -step flags -b "$b" \
+               -py "--stage1-root $MV/sam3_output_full --seqs ${seqs%,} --out-dir $MV/mvfit/$alabel/flags" \
+               -sbatch "$X --time=4:00:00 $(dep ${md[@]+"${md[@]}"})" 2>&1 | jid)
+    echo "batch $B: consistency flags ${FL[$b]} -> $MV/mvfit/$alabel/flags"
+  fi
+  if has allfit; then
+    own=(); nbr=(); files=()
+    for c in $ALLCAMS_SESSION; do
+      own+=(${S2F[$b,$c]:-}); nbr+=(${S2F[$((b - 1)),$c]:-} ${S2F[$((b + 1)),$c]:-})
+      files+=("$MV/$RAWF/$(printf 'cam%02d_batch%02d' "$c" "$b")/raw_mhr.pt")
+    done
+    gcmd=(sbatch --account="${SB4D_ACCOUNT:-daic-eemcs-insy-reit}" --partition=all --cpus-per-task=1 --mem=1G
+          --time=25:00:00 --job-name=sb4d_gate_cosilab ${NICE:+--nice=$NICE}
+          --output="$BF/code/logs/slurm_%j.out" --error="$BF/code/logs/slurm_%j.err"
+          $(AFTER= DEP_ANY="${own[*]}" dep) job_scripts/wait_files.sh 24 "${files[@]}")
+    gate=""
+    if [ "${SB4D_DRY_RUN:-0}" = 1 ]; then echo "[DRY-RUN] ${gcmd[*]}" >&2; else gate=$("${gcmd[@]}" 2>&1 | jid); fi
+    if [ -n "$FA" ]; then rng=(-start "$FA" -num_frames $((FB - FA + 1))); else rng=(-context "$CONTEXT"); fi
+    a=$(SB4D_STAGE1_DIR=$MV/sam3_output_full SB4D_FISHEYE_RAW_NAME=$RAWF \
+          bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$ALLLIST" -parts "$ALL_PARTS" \
+          -label "$alabel" "${rng[@]}" -sbatch "$X $(DEP_ANY="${nbr[*]:-}" dep $gate ${FL[$b]:-})" \
+          ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
+    AF[$b]=$(SB4D_STAGE1_DIR=$MV/sam3_output_full SB4D_FISHEYE_RAW_NAME=$RAWF \
+               bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$ALLLIST" -merge -label "$alabel" \
+               "${rng[@]}" -sbatch "$X $(dep "$a")" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
+    echo "batch $B: all-camera gate $gate fit parts $a merge ${AF[$b]} -> $MV/mvfit/$alabel"
+  fi
+  if has allrender; then
+    if [ -n "$FA" ]; then rng=(-start "$FA" -num_frames $((FB - FA + 1))); else rng=(-context "$CONTEXT"); fi
+    rr=$(SB4D_STAGE1_DIR=$MV/sam3_output_full SB4D_FISHEYE_RAW_NAME=$RAWF \
+           bash job_scripts/stage3_mvfit.sh -b "$b" -session "$SESSION" -cams "$ALLLIST" -render -label "$alabel" \
+           "${rng[@]}" -sbatch "$X --time=12:00:00 $(dep "${AF[$b]:-}")" ${OFFS[@]+"${OFFS[@]}"} 2>&1 | jid)
+    echo "batch $B: all-camera overlay videos $rr"
+  fi
+done
+if has alljoin; then
+  fl=(); for b in $BATCHES; do fl+=(${AF[$b]:-}); done
+  first=$(echo $BATCHES | awk '{print $1}'); last=$(echo $BATCHES | awk '{print $NF}')
+  jj=$(env -u SB4D_MV_ROOT bash job_scripts/backfill.sh -step join -b "$first-$last" \
+         -py "--fit-pattern $MV/mvfit/s${SESSION}b{b:02d}_all --context $CONTEXT" \
+         -sbatch "$X $(dep ${fl[@]+"${fl[@]}"})" 2>&1 | jid)
+  echo "all-camera join batches $first-$last: $jj"
+fi
 
 # join: continuous 3D keypoints over the batches of this call (CPU), after all their fits
 if has join; then
