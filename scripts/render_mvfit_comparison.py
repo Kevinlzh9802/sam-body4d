@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render two MVFit outputs side by side, with a shared 180-degree camera orbit.
+"""Render two MVFit outputs side by side (or one alone), with a shared 180-degree camera orbit.
 
 The inputs are MVFit root directories, not the exported vertices directories.
 If needed, first export vertices with scripts/export_mvfit_vertices.py, as for
@@ -8,6 +8,8 @@ scripts/view_stage3.py. This script reads meshes only, not videos or images.
 Example:
   uv run --no-sync python scripts/render_mvfit_comparison.py <mvfit1> <mvfit2> \
       --frames 6000 6600 --stride 2 --output comparison.mp4
+
+With one MVFit directory, the video is that run alone, over the full width.
 
 Requires the viz dependency group and ffmpeg with libx264. The default output
 is 2560x1440 at 30 fps, with meshes decimated to roughly 3000 vertices.
@@ -265,7 +267,7 @@ def render_group(draw, group, frame, panel_x, panel_width, top, view_height, eye
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("inputs", nargs=2, metavar="MVFIT_DIR", help="two MVFit output directories")
+    parser.add_argument("inputs", nargs="+", metavar="MVFIT_DIR", help="one or two MVFit output directories")
     parser.add_argument("--output", required=True, help="output MP4 (must not already exist)")
     parser.add_argument("--frames", nargs=2, type=int, metavar=("START", "END"), help="frame range [START, END)")
     parser.add_argument("--stride", type=int, default=1, help="keep every n-th frame")
@@ -275,6 +277,8 @@ def main():
     parser.add_argument("--verts", type=int, default=3000, help="approximate vertices per mesh")
     parser.add_argument("--camera", default=CAMERA_FILE, help="saved viewer camera JSON")
     args = parser.parse_args()
+    if len(args.inputs) > 2:
+        parser.error("give one or two MVFit directories")
     if args.stride < 1 or args.fps < 1 or args.verts < 3:
         parser.error("--stride and --fps must be positive, and --verts must be at least 3")
     if args.width < 400 or args.width % 4 or args.height < 200 or args.height % 2:
@@ -290,12 +294,12 @@ def main():
         with open(os.path.join(root, "summary.json"), encoding="utf-8") as fh:
             summary = json.load(fh)
         recordings.append((summary["session"], summary["batch"]))
-    if recordings[0] != recordings[1]:
+    if len(set(recordings)) > 1:
         raise ValueError(f"Inputs are from different recordings: {recordings}")
     groups, timeline, lo, hi, bounds = load_meshes(args.inputs, args.frames, args.stride, args.verts)
     cameras = [load_cameras(root) for root in args.inputs]
     grid = floor_segments(lo, hi)
-    panel_width = args.width // 2
+    panel_width = args.width // len(args.inputs)
     top, bottom = round(args.height * 45 / 720), round(args.height * 28 / 720)
     view_height = args.height - top - bottom
     with open(args.camera, encoding="utf-8") as fh:
@@ -320,7 +324,8 @@ def main():
                 draw = ImageDraw.Draw(image)
                 draw.rectangle((0, 0, args.width, top - 1), fill=(24, 31, 42))
                 draw.rectangle((0, args.height - bottom, args.width, args.height), fill=(24, 31, 42))
-                draw.line((panel_width, 0, panel_width, args.height), fill=(145, 153, 163), width=2)
+                if len(groups) > 1:
+                    draw.line((panel_width, 0, panel_width, args.height), fill=(145, 153, 163), width=2)
                 for panel_index, group in enumerate(groups):
                     panel_x = panel_index * panel_width
                     draw.text((panel_x + 12, top * 0.25), titles[panel_index], font=title_font, fill=(255, 255, 255))
