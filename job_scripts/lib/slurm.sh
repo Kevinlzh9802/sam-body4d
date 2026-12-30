@@ -126,9 +126,9 @@ time_to_seconds() {
 }
 
 # DAIC: jobs reach /tudelft.net and ~/linuxhome (data, outputs and the SLURM log
-# files) only through the Kerberos ticket that AUKS takes at submission and
-# renews while the job is queued or running, up to the ticket's "renew until"
-# time. Without a valid ticket a job fails within seconds and leaves no log
+# files) only through the Kerberos ticket that AUKS takes at submission. AUKS
+# does not renew it in a running job here, so self_submit does (kinit -R, every
+# SB4D_KRENEW_EVERY s, up to the ticket's "renew until" time). Without a valid ticket a job fails within seconds and leaves no log
 # files; once the renewal runs out, it dies mid-run without a trace (its log
 # files are on that storage too). https://doc.daic.tudelft.nl/docs/storage/storage/
 # Refuses to submit unless the ticket is renewable for the job's time limit + 1 day of queueing.
@@ -160,7 +160,17 @@ self_submit() {
   if [ -n "${SLURM_JOB_ID:-}" ]; then
     echo "[INFO] Job $SLURM_JOB_ID on $(hostname -s), started $(date '+%F %T')"
     if [ "$CLUSTER" = daic ] && command -v klist >/dev/null 2>&1; then
-      local ticket
+      local ticket every="${SB4D_KRENEW_EVERY:-1800}"
+      # AUKS does not renew the ticket of a running job here: a job still running when its ticket (10 h from the last
+      # kinit/auks -a) expires loses /tudelft.net and dies within a minute, without a traceback. The ticket is
+      # renewable (up to its "renew until"), so the job renews it itself: now, then every SB4D_KRENEW_EVERY s.
+      if [ "$every" != 0 ] && command -v kinit >/dev/null 2>&1 && klist -s 2>/dev/null; then
+        timeout 30 kinit -R </dev/null 2>/dev/null || echo "[WARN] kinit -R failed at job start" >&2
+        ( while sleep "$every"; do
+            timeout 30 kinit -R </dev/null 2>/dev/null || echo "[WARN] $(date '+%F %T') kinit -R failed: storage access ends when the ticket expires" >&2
+          done ) </dev/null >/dev/null &
+        disown   # out of the job table: a bare `wait` (common.sh run_in_container) must not wait for it
+      fi
       ticket="$(klist 2>/dev/null | awk '/krbtgt/ { e = $3 " " $4 } /renew until/ { sub(/.*renew until */, ""); r = $0 }
                                      END { if (e != "") print "expires " e ", renewable until " r }' || true)"
       echo "[INFO] Kerberos ticket: ${ticket:-none (network storage will fail)}"
