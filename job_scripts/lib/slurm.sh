@@ -164,12 +164,26 @@ self_submit() {
       # AUKS does not renew the ticket of a running job here: a job still running when its ticket (10 h from the last
       # kinit/auks -a) expires loses /tudelft.net and dies within a minute, without a traceback. The ticket is
       # renewable (up to its "renew until"), so the job renews it itself: now, then every SB4D_KRENEW_EVERY s.
+      # Each job also holds its own copy: by default a job's ticket sits in the node's per-user KCM store, which the
+      # end of any other job of ours on the node wipes (2026-12-30: renewals then failed, and the job lost the share
+      # ~3 h later). A FILE cache of its own (auks -g) is out of reach of that; the share's login reads KRB5CCNAME
+      # from the process environment, which the container keeps.
+      local own_cc="/tmp/krb5cc_$(id -u)_job${SLURM_JOB_ID}"
+      if [ "$every" != 0 ] && command -v auks >/dev/null 2>&1 \
+         && timeout 60 auks -g -C "FILE:$own_cc" >/dev/null 2>&1 && KRB5CCNAME="FILE:$own_cc" klist -s 2>/dev/null; then
+        export KRB5CCNAME="FILE:$own_cc"
+        echo "[INFO] Kerberos ticket: own cache $KRB5CCNAME"
+      elif [ "$every" != 0 ]; then
+        echo "[WARN] auks -g into $own_cc failed: keeping ${KRB5CCNAME:-the default cache} (another job's end may wipe it)" >&2
+      fi
       if [ "$every" != 0 ] && command -v kinit >/dev/null 2>&1 && klist -s 2>/dev/null; then
         # kinit -R fails now and then (seen 2026-12-30, any node): up to 3 tries 20 s apart, the error logged
         krenew_once() {
           local t err
           for t in 1 2 3; do
             err=$(timeout 30 kinit -R </dev/null 2>&1) && return 0
+            # own cache gone or not renewable: fetch the ticket last pushed with auks -a again
+            [[ "${KRB5CCNAME:-}" != FILE:* ]] || { timeout 60 auks -g -C "$KRB5CCNAME" >/dev/null 2>&1 && klist -s && return 0; }
             sleep 20
           done
           echo "[WARN] $(date '+%F %T') kinit -R failed 3x ($1): ${err:-timeout} [KRB5CCNAME=${KRB5CCNAME:-unset};" \
