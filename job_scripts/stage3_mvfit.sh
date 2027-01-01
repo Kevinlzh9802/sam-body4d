@@ -156,7 +156,8 @@ for bn in "${BATCH_NUMS[@]}"; do
     seq="cam${cam}_batch$(printf %02d "$bn")"
     # SB4D_FISHEYE_RAW_EXTRA: more Stage 2 folders (a:b, under MV_ROOT), for cameras without Stage 2 in FISHEYE_RAW_DIR
     rawdir=""
-    for d in "$FISHEYE_RAW_DIR" ${SB4D_FISHEYE_RAW_EXTRA//:/ }; do
+    extra="${SB4D_FISHEYE_RAW_EXTRA:-}"
+    for d in "$FISHEYE_RAW_DIR" ${extra//:/ }; do
       [ -f "$d/$seq/raw_mhr.pt" ] && { rawdir=$d; break; }
     done
     if [ -z "$rawdir" ]; then
